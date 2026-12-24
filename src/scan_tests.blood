@@ -82,6 +82,19 @@ test "looks for repositories four levels down, not five" {
     }
 }
 
+test "notes names discovery cannot follow" {
+    provide { TestHost } {
+        let t = std.r#test.TempDir.with_prefix("diet")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let found = make_repository(t.join("unspellable")?, "repo")?
+        provide { UnspellableNames } {
+            let report = scan_workspace([t.path()])
+            assert [repository.path.clone() for repository in report.repositories] == [found]
+            assert has_warning(report.warnings, real_path(t.join("unspellable")?)?, "not valid UTF-8")
+        }
+    }
+}
+
 test "a linked worktree nested in its parent is measured once, as its own" {
     provide { TestHost } {
         let t = std.r#test.TempDir.with_prefix("diet")?

@@ -6,20 +6,24 @@ pub struct MoveFailed { pub message: str }
 
 pub const NOT_SCANNED: str = "That worktree was not returned by the latest scan."
 
-/// The first directory under `folder` that holds a `.git` (a repository or linked worktree), checked by
-/// name only so it stays quick even for a large node_modules. Fails if part of the folder can't be read,
-/// since then it can't be shown to be safe to move.
-priv fn find_repository_inside(folder: str) -> Option<str> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+/// Why what `folder` holds may not move: a `.git` somewhere below it (a repository or linked worktree).
+/// Checked by name only, so it stays quick even for a large node_modules. Part of the folder that can't be
+/// read, or a name that can't be followed, could hide a repository, so neither is ever passed over.
+priv fn contents_refusal(folder: str) -> Option<str> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     let level: Vec<str> = [folder.clone()]
     while !level.is_empty() {
-        let listings = std.tasks.par_map_dynamic(level.view_of(), 16) { dir => try std.sys.Fs.list(dir) }
+        let listings = std.tasks.par_map_dynamic(level.view_of(), 16) { dir => try std.sys.Fs.list_lossless(dir) }
         let next: Vec<str> = []
         for i in 0..level.len() {
             match listings[i] {
                 .Err(e) => fail e.clone()
-                .Ok(entries) => {
-                    for e in entries {
-                        if e.name == ".git" { return .Some(level[i].clone()) }
+                .Ok(listing) => {
+                    // Linux allows names that aren't text; `Fs.list` would leave them out silently.
+                    if !listing.invalid.is_empty() {
+                        return .Some("Skipped because ${level[i]} holds a name that is not valid UTF-8, so it can't be checked for repositories")
+                    }
+                    for e in listing.entries {
+                        if e.name == ".git" { return .Some("Skipped because it contains a Git repository or worktree at ${level[i]}") }
                         if e.kind is .Dir { next.push(std.path.join(level[i], e.name)) }
                     }
                 }
@@ -42,10 +46,7 @@ priv fn refusal(
     }
     if !(std.sys.Fs.lstat(folder)?.kind is .Dir) { return .Some("Skipped because it is no longer a real directory") }
     if real_path(folder)? != folder { return .Some("Skipped because its location changed since the scan") }
-    if find_repository_inside(folder)? is .Some(repository) {
-        return .Some("Skipped because it contains a Git repository or worktree at $repository")
-    }
-    .None
+    contents_refusal(folder)?
 }
 
 /// Moves the generated folders the latest scan found in one worktree into a fresh folder below

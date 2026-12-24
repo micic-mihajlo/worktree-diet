@@ -65,12 +65,18 @@ priv fn discover(root: str, mut warnings: Vec<ScanWarning>) -> Vec<str> needs { 
     let level: Vec<str> = [root.clone()]
     for depth in 0..=DISCOVERY_MAX_DEPTH {
         // One level at a time, its directories in parallel.
-        let listings = std.tasks.par_map_dynamic(level.view_of(), 16) { dir => try std.sys.Fs.list(dir) }
+        let listings = std.tasks.par_map_dynamic(level.view_of(), 16) { dir => try std.sys.Fs.list_lossless(dir) }
         let next: Vec<str> = []
         for i in 0..level.len() {
             match listings[i] {
                 .Err(e) => warnings.push(ScanWarning { path: level[i].clone(), message: "Could not discover repositories: ${e.kind}" })
-                .Ok(entries) => {
+                .Ok(listing) => {
+                    let entries = listing.entries
+                    if !listing.invalid.is_empty() {
+                        warnings.push(ScanWarning {
+                            path: level[i].clone(), message: "Did not look for repositories below names that are not valid UTF-8",
+                        })
+                    }
                     if entries.any({ e => e.name == ".git" && e.kind is .Dir | .File }) {
                         found.push(level[i].clone())
                     } else if depth < DISCOVERY_MAX_DEPTH {

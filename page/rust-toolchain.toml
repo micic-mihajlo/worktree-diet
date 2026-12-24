@@ -1,0 +1,5 @@
+# The toolchain Rune pins at the revision in Cargo.toml.
+[toolchain]
+channel = "1.99.1"
+components = ["clippy", "rustfmt"]
+targets = ["wasm32-unknown-unknown"]

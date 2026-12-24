@@ -1,8 +1,7 @@
-node_modules/
 build/
 .blood/
-# Generated from src/public by scripts/build-page.ts
-src/page.blood
+page/target/
+# Generated from page/ by scripts/embed_page.blood
+src/page_files/
 .DS_Store
-coverage/
 .lazyweb/

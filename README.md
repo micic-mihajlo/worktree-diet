@@ -4,24 +4,24 @@ Worktree Diet is a local macOS-style utility for finding generated storage in Gi
 
 ## Run
 
-Worktree Diet is written in [Blood](https://github.com/anomalyco/blood); its page is TypeScript, bundled by [Bun](https://bun.sh). Building needs both, plus Clang (Xcode Command Line Tools on macOS). `package.blood` pins the Blood version, and the pin matters: Blood is pre-alpha and changes between releases.
+Worktree Diet is written in [Blood](https://github.com/anomalyco/blood), and its page in Rust with [Rune](https://github.com/anomalyco/rune). Building needs Blood, Rust through [rustup](https://rustup.rs), and Clang (Xcode Command Line Tools on macOS). `package.blood`, `page/Cargo.toml` and `page/rust-toolchain.toml` pin the versions, and the pins matter: Blood and Rune are both pre-release and change without notice.
 
 ```sh
-bun install
-bun run start -- /path/to/repositories /another/location
+make
+build/worktree-diet /path/to/repositories /another/location
 ```
+
+The first build compiles Rune and takes a few minutes; later ones only rebuild what changed. `build/worktree-diet` is a single file with the page inside. Run it from anywhere: it needs only Git and a browser.
 
 To try it without scanning anything — or to take screenshots without exposing your own paths — run the demo workspace:
 
 ```sh
-bun run start -- --demo
+build/worktree-diet --demo
 ```
 
 Demo mode serves a realistic sample workspace from memory. Moving folders to Trash is simulated; nothing on disk is read or touched.
 
 Each argument can be a Git repository/worktree or a parent directory. Parent discovery is bounded to four levels, ignores symbolic links, `.git` internals, and recognised generated directories. The server binds only to `127.0.0.1` and opens a local browser utility; pass `--no-open` to just print its address.
-
-`bun run build` makes a standalone executable with the page inside. Run `build/worktree-diet` from anywhere; it needs neither Bun nor Blood, only Git.
 
 ## What it reports
 
@@ -41,15 +41,11 @@ On macOS, folders move by rename into `~/.Trash/Worktree Diet/<unique-id>`. Noth
 ## Development
 
 ```sh
-bun run check    # everything below, in order
-bun run lint     # Blood and Biome lint (`bun run format` fixes the TypeScript)
-bun run typecheck
-bun run test
-bun run build    # standalone executable at build/worktree-diet
-bun run smoke    # runs that executable from another directory and checks the page and API over HTTP
+make check    # everything below, in order
+make lint     # Blood and Rust lints and formatting
+make test     # both test suites
+make smoke    # runs the executable from another directory and checks the page and API over HTTP
 ```
-
-Each of these first writes `src/page.blood`, the bundled page as a constant; run `bun run page` before calling `blood` yourself.
 
 | Path | |
 |---|---|
@@ -59,9 +55,14 @@ Each of these first writes `src/page.blood`, the bundled page as a constant; run
 | `src/trash.blood` | The Trash move and its safety checks |
 | `src/server.blood` | Local HTTP server; disk and demo workspaces behind one service |
 | `src/demo.blood` | The in-memory demo workspace |
-| `src/public/` | The browser app: `main.ts` wires `meter`, `list` and `inspector`; `format` and `model` are pure and unit tested; `report.ts` mirrors the server's types |
+| `page/src/page.rs` | The page's state: scans, moves, selection and filters |
+| `page/src/view/` | How it looks; `theme.rs` has the colours and type |
+| `page/src/model.rs`, `format.rs`, `meter.rs` | View logic with no drawing in it |
+| `page/src/report.rs` | The parts of the API the page reads |
 
-The Blood tests sit beside the code as `*_tests.blood` and use real temporary Git repositories, linked worktrees, hardlinks and temporary Trash roots. They cover discovery and deduplication, stale and nested worktrees, deterministic hardlink accounting, every activity cause, the move's safety checks, the Host check, and which requests may share a scan. Scans and moves run one at a time, so a report never shows folders half-moved. The frontend's formatting and view logic have unit tests, and the worktree list has DOM tests.
+`make` compiles the page to WebAssembly, gzips it, and writes it to `src/page_files/` as Blood constants, which the server sends as they are. Rune draws the page on a canvas, with WebGPU where the browser has it and on the CPU where it doesn't, and keeps a DOM copy for screen readers.
+
+The Blood tests sit beside the code as `*_tests.blood` and use real temporary Git repositories, linked worktrees, hardlinks and temporary Trash roots. They cover discovery and deduplication, stale and nested worktrees, deterministic hardlink accounting, every activity cause, the move's safety checks, the Host check, and which requests may share a scan. Scans and moves run one at a time, so a report never shows folders half-moved. The page's tests drive the whole page without a browser: scanning, filtering, the keyboard, confirming a move, errors, and an accessibility audit of every layout.
 
 ## License
 

@@ -10,13 +10,18 @@ priv fn post_move(token: str, body: str) -> http.TestReq {
     http.TestReq.post("/api/move-to-trash").host(TEST_HOST).header(MUTATION_TOKEN_HEADER, token).body_json(body)
 }
 
-test "serves the whole page in one response" {
+test "serves every file of the page, compressed" {
     provide { std.sys.Clock.Live, Workspace.Demo, Pages(test_access()) } {
-        let page = http.TestServer.new()?.get("/")
-        assert page.status == 200 && page.content_type() is .Some("text/html; charset=utf-8")
-        let html = page.body_text()?
-        assert html.contains("id=\"worktree-list\"") && html.contains("data:font/woff2;base64,")
-        assert http.TestServer.new()?.get("/missing").status == 404
+        let server = http.TestServer.new()?
+        for path in PAGE_PATHS {
+            let file = server.get(path)
+            assert file.status == 200
+            assert file.header("content-encoding") is .Some("gzip")
+        }
+        assert server.get("/").content_type() is .Some("text/html; charset=utf-8")
+        // Browsers only compile WebAssembly as it streams in when it is labelled as such.
+        assert server.get("/app_bg.wasm").content_type() is .Some("application/wasm")
+        assert server.get("/missing").status == 404
     }
 }
 

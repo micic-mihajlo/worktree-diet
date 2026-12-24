@@ -10,9 +10,10 @@ pub const MUTATION_TOKEN_HEADER: str = "x-worktree-diet-token"
 priv const MAX_BODY_BYTES: u64 = 16 * 1024 * 1024
 priv const MAX_RESPONSE_BYTES: u64 = 256 * 1024 * 1024
 
-priv const PAGE_ROUTE: u32 = 0
-priv const REPORT_ROUTE: u32 = 1
-priv const MOVE_ROUTE: u32 = 2
+priv const REPORT_ROUTE: u32 = 0
+priv const MOVE_ROUTE: u32 = 1
+/// Each of the page's files has its own route, from here on in `PAGE_PATHS` order.
+priv const FIRST_PAGE_ROUTE: u32 = 2
 
 /// GET /api/report
 @derive(std.Json)
@@ -163,18 +164,32 @@ priv fn answer_api(access: Access, meta: http.RequestMeta, req: http.Request) ->
     }
 }
 
+/// A file of the page. They are embedded gzipped, and every browser that can run the page accepts that.
+priv fn page_response(path: str) -> http.Response {
+    match page_file(path) {
+        .Some((content_type, bytes)) => http.Response.bytes(200, bytes.clone())
+            .with_content_type(content_type)
+            .with_header("Content-Encoding", "gzip")
+        .None => http.Response.text(404, "Not found")
+    }
+}
+
 /// Answers the page on the server's own thread. API routes come here only when no worker lane runs.
 pub layer Pages(move access: Access): http.Exchange needs { Workspace } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        b.add_with_plan(.Get, "/", PAGE_ROUTE, .Discard)?
+        let id = FIRST_PAGE_ROUTE
+        for path in PAGE_PATHS {
+            b.add_with_plan(.Get, path, id, .Discard)?
+            id += 1
+        }
         b.add_with_plan(.Get, "/api/report", REPORT_ROUTE, .Worker {})?
         b.add_with_plan(.Post, "/api/move-to-trash", MOVE_ROUTE, .Worker { max_bytes: .Some(MAX_BODY_BYTES) })?
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if http.unmatched_response(req) is .Some(response) { return .Reply(response) }
-        .Reply(if req.route_id == PAGE_ROUTE {
-            http.Response.text(200, PAGE.clone()).with_content_type("text/html; charset=utf-8")
+        .Reply(if req.route_id >= FIRST_PAGE_ROUTE {
+            page_response(PAGE_PATHS[(req.route_id - FIRST_PAGE_ROUTE).to_u64()])
         } else {
             answer_api(access, meta, req)
         })

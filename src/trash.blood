@@ -1,0 +1,86 @@
+/// Moves generated folders to Trash: the only thing Worktree Diet ever changes on disk.
+namespace diet
+
+/// A move that can't start.
+pub struct MoveFailed { pub message: str }
+
+pub const NOT_SCANNED: str = "That worktree was not returned by the latest scan."
+
+/// The first directory under `folder` that holds a `.git` (a repository or linked worktree), checked by
+/// name only so it stays quick even for a large node_modules. Fails if part of the folder can't be read,
+/// since then it can't be shown to be safe to move.
+priv fn find_repository_inside(folder: str) -> Option<str> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let level: Vec<str> = [folder.clone()]
+    while !level.is_empty() {
+        let listings = std.tasks.par_map_dynamic(level.view_of(), 16) { dir => try std.sys.Fs.list(dir) }
+        let next: Vec<str> = []
+        for i in 0..level.len() {
+            match listings[i] {
+                .Err(e) => fail e.clone()
+                .Ok(entries) => {
+                    for e in entries {
+                        if e.name == ".git" { return .Some(level[i].clone()) }
+                        if e.kind is .Dir { next.push(std.path.join(level[i], e.name)) }
+                    }
+                }
+            }
+        }
+        level = move next
+    }
+    .None
+}
+
+/// Why `folder` may not move right now, or `.None` when it is safe: inside the worktree, still a real
+/// directory, still at the same canonical path (so a parent swapped for a symlink since the scan can't
+/// redirect the move), and holding no Git repository or worktree, including ones created since the scan.
+priv fn refusal(
+    report: ScanReport, worktree: WorktreeRecord, folder: str,
+) -> Option<str> needs { std.sys.Fs, RealPathSys, std.tasks.Tasks } fails { std.sys.IoError } {
+    if !is_inside(worktree.path, folder) { return .Some("Skipped because it is outside the scanned worktree") }
+    for other in report.worktrees {
+        if is_inside(folder, other.path) { return .Some("Skipped because it contains the worktree ${other.path}") }
+    }
+    if !(std.sys.Fs.lstat(folder)?.kind is .Dir) { return .Some("Skipped because it is no longer a real directory") }
+    if real_path(folder)? != folder { return .Some("Skipped because its location changed since the scan") }
+    if find_repository_inside(folder)? is .Some(repository) {
+        return .Some("Skipped because it contains a Git repository or worktree at $repository")
+    }
+    .None
+}
+
+/// Moves the generated folders the latest scan found in one worktree into a fresh folder below
+/// `trash_root`. Paths come only from the report, and each is checked again right before it moves.
+pub fn move_generated_directories(
+    report: ScanReport, worktree_path: str, confirmed: Option<Vec<str>>, trash_root: str,
+) -> TrashResult
+    needs { std.sys.Fs, RealPathSys, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { MoveFailed }
+{
+    let canonical = (try real_path(worktree_path)).ok()
+    let .Some(at) = report.worktrees.find_index({ record => canonical is .Some(path) && record.path == path }) else {
+        fail MoveFailed { message: NOT_SCANNED }
+    }
+    let worktree = report.worktrees[at]
+    let id = std.Uuid.v4() catch { e => fail MoveFailed { message: "Could not name a Trash folder: $e" } }
+    let trash_path = std.path.join(trash_root, "${wall_ms()}-$id")
+    let moved: Vec<Moved> = []
+    let (folders, warnings) = folders_to_move(worktree, confirmed)
+    for folder in folders {
+        let skipped: Option<str> = try {
+            let why = refusal(report, worktree, folder.path)?
+            if why is .None {
+                if moved.is_empty() { std.sys.Fs.make_dir_all(trash_path)? }
+                let target = std.path.join(trash_path, "${moved.len()}-${folder.name}")
+                std.sys.Fs.rename(folder.path, target)?
+                moved.push(Moved { from: folder.path.clone(), to: target })
+            }
+            why
+        } catch {
+            std.sys.IoError { kind: .Other(code), .. } if code == std.os.EXDEV =>
+                .Some("Skipped because it is on a different volume from the Trash, so moving would mean copying; nothing was changed")
+            e => .Some("Could not move directory: $e")
+        }
+        if skipped is .Some(message) { warnings.push(ScanWarning { path: folder.path.clone(), message: message.clone() }) }
+    }
+    TrashResult { moved, warnings, trash_path }
+}

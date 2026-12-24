@@ -1,7 +1,7 @@
-import type { ActivityState } from "../scanner.ts";
 import { element } from "./dom.ts";
 import { byteParts, byteScale, formatBytes } from "./format.ts";
 import { apportionCells } from "./model.ts";
+import type { ActivityState } from "./report.ts";
 
 export type MeterLayer = ActivityState | "freed";
 const layers: readonly MeterLayer[] = ["likely-inactive", "review", "recent", "freed"];

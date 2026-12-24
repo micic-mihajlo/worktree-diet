@@ -1,4 +1,3 @@
-import type { ScanReport, WorktreeRecord } from "../scanner.ts";
 import { fetchReport, moveToTrash } from "./api.ts";
 import { element } from "./dom.ts";
 import { escapeHtml, formatBytes, formatTime, plural } from "./format.ts";
@@ -6,6 +5,7 @@ import { renderInspector } from "./inspector.ts";
 import { WorktreeList } from "./list.ts";
 import { StorageMeter } from "./meter.ts";
 import { type Filter, filterRecords, findAmbiguousPaths, folderLabel, states, stateTotals } from "./model.ts";
+import type { ScanReport, WorktreeRecord } from "./report.ts";
 
 const ui = {
   roots: element("#roots"),

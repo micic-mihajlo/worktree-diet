@@ -1,5 +1,8 @@
 node_modules/
 build/
+.blood/
+# Generated from src/public by scripts/build-page.ts
+src/page.blood
 .DS_Store
 coverage/
 .lazyweb/

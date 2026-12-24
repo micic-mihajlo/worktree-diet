@@ -1,0 +1,125 @@
+/// Demo mode serves a realistic, entirely in-memory workspace so the UI can be shown or shared without
+/// exposing real paths. Nothing here touches the filesystem.
+namespace diet
+
+priv const DEMO_HOME: str = "/Users/you/Developer"
+priv const MB: f64 = 1_048_576.0
+priv const GB: f64 = 1_073_741_824.0
+
+priv struct DemoWorktree {
+    priv repository: str
+    priv branch: str
+    /// The worktree's own folder; empty for the main one.
+    priv folder: str = ""
+    priv days_ago: u64
+    priv dirty: bool = false
+    priv source_mb: f64
+    priv generated: Vec<(str, f64)>
+}
+
+priv fn demo_worktrees() -> Vec<DemoWorktree> {
+    [
+        DemoWorktree {
+            repository: "storefront", branch: "main", days_ago: 1, source_mb: 46.0,
+            generated: [("node_modules", 1.37 * GB), (".next", 380.0 * MB), (".turbo", 120.0 * MB)],
+        },
+        DemoWorktree {
+            repository: "storefront", branch: "feat/checkout-v2", folder: "storefront-checkout-v2", days_ago: 64, source_mb: 47.0,
+            generated: [("node_modules", 1.61 * GB), (".next", 512.0 * MB), (".turbo", 210.0 * MB)],
+        },
+        DemoWorktree {
+            repository: "storefront", branch: "fix/hydration-flash", folder: "storefront-hydration", days_ago: 41, source_mb: 46.0,
+            generated: [("node_modules", 1.35 * GB), (".next", 290.0 * MB)],
+        },
+        DemoWorktree {
+            repository: "storefront", branch: "exp/rsc-migration", folder: "storefront-rsc", days_ago: 3, dirty: true, source_mb: 51.0,
+            generated: [("node_modules", 1.48 * GB), (".next", 440.0 * MB)],
+        },
+        DemoWorktree { repository: "ledger-api", branch: "main", days_ago: 2, source_mb: 18.0, generated: [("target", 4.2 * GB)] },
+        DemoWorktree {
+            repository: "ledger-api", branch: "perf/batch-writes", folder: "ledger-api-batch", days_ago: 97, source_mb: 18.0,
+            generated: [("target", 4.98 * GB)],
+        },
+        DemoWorktree {
+            repository: "ledger-api", branch: "chore/bump-tokio", folder: "ledger-api-tokio", days_ago: 18, dirty: true, source_mb: 18.0,
+            generated: [("target", 3.71 * GB)],
+        },
+        DemoWorktree {
+            repository: "vision-lab", branch: "main", days_ago: 12, source_mb: 92.0,
+            generated: [(".venv", 2.83 * GB), (".cache", 760.0 * MB)],
+        },
+        DemoWorktree {
+            repository: "vision-lab", branch: "spike/onnx-export", folder: "vision-lab-onnx", days_ago: 132, source_mb: 88.0,
+            generated: [(".venv", 3.03 * GB), (".cache", 1.17 * GB)],
+        },
+        DemoWorktree {
+            repository: "design-system", branch: "main", days_ago: 5, source_mb: 31.0,
+            generated: [("node_modules", 980.0 * MB), ("dist", 64.0 * MB), (".turbo", 48.0 * MB)],
+        },
+        DemoWorktree {
+            repository: "design-system", branch: "feat/tokens-v3", folder: "design-system-tokens", days_ago: 37, source_mb: 31.0,
+            generated: [("node_modules", 1020.0 * MB), ("dist", 72.0 * MB), ("coverage", 38.0 * MB)],
+        },
+    ]
+}
+
+priv fn demo_record(entry: DemoWorktree, now_ms: u64) -> WorktreeRecord {
+    let repository_path = "$DEMO_HOME/${entry.repository}"
+    let path = if entry.folder.is_empty() { repository_path.clone() } else { "$DEMO_HOME/${entry.folder}" }
+    let source = (entry.source_mb * MB).to_u64()
+    let sizes = CategorySizes { source_other: source }
+    let allocated_sizes = CategorySizes { source_other: source }
+    let generated_directories: Vec<GeneratedDirectory> = []
+    for (name, bytes) in entry.generated {
+        let .Some(category) = generated_category(name) else { continue }
+        // Small files round up to whole blocks, so allocated storage sits slightly above logical size.
+        let allocated_bytes = bytes.to_u64()
+        let logical_bytes = (bytes * 0.97).to_u64()
+        sizes.add(.Some(category), logical_bytes)
+        allocated_sizes.add(.Some(category), allocated_bytes)
+        generated_directories.push(GeneratedDirectory { path: "$path/$name", name: name.clone(), category, logical_bytes, allocated_bytes })
+    }
+    let record = WorktreeRecord {
+        repository_id: "demo:${entry.repository}", repository_path, branch: entry.branch.clone(), path,
+        status: if entry.dirty { .Dirty } else { .Clean },
+        last_commit_at: .Some(now_ms - entry.days_ago * DAY_MS),
+        sizes, allocated_sizes, generated_directories, warnings: [],
+    }
+    record.summarize(now_ms)
+    record
+}
+
+pub fn demo_report(now_ms: u64) -> ScanReport {
+    let worktrees = [demo_record(entry, now_ms) for entry in demo_worktrees()]
+    let repositories: Vec<Repository> = []
+    for record in worktrees {
+        if repositories.any({ known => known.id == record.repository_id }) { continue }
+        repositories.push(Repository { id: record.repository_id.clone(), path: record.repository_path.clone() })
+    }
+    build_report([DEMO_HOME], move repositories, move worktrees, [], now_ms)
+}
+
+/// Mirrors `move_generated_directories` without a disk: only worktrees and folders from the latest report
+/// move, and the report is then summarised again.
+pub fn simulate_move(
+    report: ScanReport, worktree_path: str, confirmed: Option<Vec<str>>, now_ms: u64,
+) -> (TrashResult, ScanReport) fails { MoveFailed } {
+    let .Some(at) = report.worktrees.find_index({ record => record.path == worktree_path }) else {
+        fail MoveFailed { message: NOT_SCANNED }
+    }
+    let trash_path = "/Users/you/.Trash/Worktree Diet/demo"
+    let record = report.worktrees[at].clone()
+    let (folders, warnings) = folders_to_move(record, confirmed)
+    let moved: Vec<Moved> = []
+    for folder in folders {
+        record.sizes.remove(folder.category, folder.logical_bytes)
+        record.allocated_sizes.remove(folder.category, folder.allocated_bytes)
+        moved.push(Moved { from: folder.path.clone(), to: "$trash_path/${moved.len()}-${folder.name}" })
+    }
+    record.generated_directories = [kept.clone() for kept in record.generated_directories if !folders.contains(kept)]
+    record.summarize(now_ms)
+    let worktrees = [other.clone() for other in report.worktrees if other.path != worktree_path]
+    worktrees.push(move record)
+    let next = build_report(report.roots.clone(), report.repositories.clone(), move worktrees, [], now_ms)
+    (TrashResult { moved, warnings, trash_path }, next)
+}

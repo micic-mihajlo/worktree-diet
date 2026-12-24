@@ -1,7 +1,9 @@
-// Runs the compiled binary from an unrelated directory and checks that the page, every asset it
-// references, and the API all work. `bun run build` used to emit a server whose page and assets 500'd.
+// Runs the executable from an unrelated directory over a real socket and checks what unit tests can't: the
+// page is embedded and self-contained, its own view logic understands the API, and moves need the token.
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
+import { stateTotals, verdict } from "../src/public/model.ts";
+import { type MoveResponse, MUTATION_TOKEN_HEADER, type ReportResponse } from "../src/public/report.ts";
 
 const binary = resolve(import.meta.dir, "../build/worktree-diet");
 const child = Bun.spawn([binary, "--demo", "--no-open"], { cwd: tmpdir(), stdout: "pipe", stderr: "inherit" });
@@ -25,16 +27,29 @@ const url = output.match(/http:\/\/\S+/)?.[0] ?? fail("no address");
 const page = await fetch(url);
 if (!page.ok) fail(`GET / returned ${page.status}`);
 const html = await page.text();
-const assets = [...html.matchAll(/(?:src|href)="(\/[^"]+)"/g)].map((match) => match[1] ?? "");
-if (!assets.some((asset) => asset.endsWith(".js"))) fail("the page references no script");
-if (!assets.some((asset) => asset.endsWith(".css"))) fail("the page references no stylesheet");
-for (const asset of assets) {
-  const response = await fetch(new URL(asset, url));
-  if (!response.ok) fail(`GET ${asset} returned ${response.status}`);
-}
-const api = await fetch(new URL("/api/report", url));
-const body = (await api.json()) as { report?: { worktrees?: unknown[] } };
-if (!api.ok || !body.report?.worktrees?.length) fail(`GET /api/report returned ${api.status}`);
+if (!html.includes("<script") || !html.includes("<style")) fail("the page has no inlined script or styles");
+const external = [...html.matchAll(/<(?:script|link)[^>]+(?:src|href)="(?!data:)([^"]+)"/g)].map((match) => match[1]);
+if (external.length > 0) fail(`the page still references ${external.join(", ")}`);
+
+const response = await fetch(new URL("/api/report", url));
+if (!response.ok) fail(`GET /api/report returned ${response.status}`);
+const { report, mutationToken } = (await response.json()) as ReportResponse;
+const totals = stateTotals(report); // throws on a state the page doesn't know
+const counted = Object.values(totals).reduce((sum, { count }) => sum + count, 0);
+if (counted === 0 || counted !== report.worktrees.length) fail("the page and the API disagree about worktrees");
+if (!report.worktrees.every((record) => typeof verdict(record) === "string")) fail("a worktree has no verdict");
+
+const target = report.worktrees[0] ?? fail("the demo has no worktrees");
+const move = (token: string): Promise<Response> =>
+  fetch(new URL("/api/move-to-trash", url), {
+    method: "POST",
+    headers: { "content-type": "application/json", [MUTATION_TOKEN_HEADER]: token },
+    body: JSON.stringify({ worktreePath: target.path }),
+  });
+if ((await move("wrong")).status !== 403) fail("a move without the token was not refused");
+const moved = (await (await move(mutationToken)).json()) as MoveResponse;
+if (moved.report.generatedAllocatedBytes !== report.generatedAllocatedBytes - target.generatedAllocatedBytes)
+  fail("a move did not free that worktree's storage");
 
 child.kill();
-console.log(`smoke test passed: page, ${assets.length} assets and the API work from ${tmpdir()}`);
+console.log(`smoke test passed: page (${(html.length / 1024).toFixed(0)} KB) and API work from ${tmpdir()}`);

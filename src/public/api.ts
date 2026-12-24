@@ -4,7 +4,7 @@ import {
   type MoveResponse,
   MUTATION_TOKEN_HEADER,
   type ReportResponse,
-} from "../protocol.ts";
+} from "./report.ts";
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   let response: Response;

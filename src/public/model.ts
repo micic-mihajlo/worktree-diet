@@ -1,6 +1,7 @@
 // Pure view logic over the scan report. No DOM access, so it can be unit tested.
-import type { ActivityState, GeneratedCategory, ScanReport, WorktreeRecord } from "../scanner.ts";
+
 import { baseName, daysSince } from "./format.ts";
+import type { ActivityState, GeneratedCategory, ScanReport, WorktreeRecord } from "./report.ts";
 
 export type Filter = ActivityState | "all";
 export const states: readonly ActivityState[] = ["likely-inactive", "review", "recent"];

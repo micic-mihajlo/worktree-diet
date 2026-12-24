@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import type { WorktreeList } from "../src/public/list.ts";
-import type { WorktreeRecord } from "../src/scanner.ts";
+import type { WorktreeRecord } from "../src/public/report.ts";
 import { record } from "./records.ts";
 
 // A DOM for this file only; unregistered afterwards so other files keep Bun's own globals (fetch, etc.).

@@ -1,0 +1,28 @@
+/// Canonical paths, which is how worktrees and folders are told apart.
+namespace diet
+
+pub shareable extern service RealPathSys {
+    /// `char *realpath(const char *path, char *resolved)`; `0` when it fails.
+    priv fn realpath(path: std.ffi.CStr, mut resolved: [u8]) -> u64 = "realpath";
+}
+
+/// At least PATH_MAX on every supported system, as realpath(3) requires.
+priv const PATH_BYTES: u64 = 4096
+
+/// The one path that names what `path` leads to: absolute, without links, and on a case-insensitive
+/// volume in the case it is stored in. Unlike `std.sys.Fs.resolve`, it fails when nothing is there.
+pub fn real_path(path: str) -> str needs { std.sys.Fs, RealPathSys } fails { std.sys.IoError } {
+    let resolved = std.bytes.Bytes.zeroed(PATH_BYTES)
+    let found = provide { std.mem.Arena } {
+        let c_path = std.ffi.CStr.from_str(path) catch { _ => fail std.sys.io(.Invalid, path) }
+        let out: [u8] = resolved.slice_mut(0, PATH_BYTES)
+        RealPathSys.realpath(c_path, mut out) != 0
+    }
+    if !found {
+        // The metadata call names the reason; if it finds something, the path still has no usable name.
+        let _ = std.sys.Fs.stat(path)?
+        fail std.sys.io(.NotFound, path)
+    }
+    let bytes = resolved.view_of()
+    std.bytes.to_str(bytes[0..std.bytes.find_byte(bytes, 0, PATH_BYTES, 0)]) catch { _ => fail std.sys.io(.Invalid, path) }
+}

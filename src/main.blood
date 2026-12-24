@@ -1,0 +1,81 @@
+/// The command line: checks the arguments, starts the server and opens the page.
+namespace diet
+
+priv const USAGE: str = """
+    Worktree Diet
+
+    Usage: worktree-diet <repository-or-parent> [more paths…]
+           worktree-diet --demo
+
+    Scans Git repositories and worktrees below each path (bounded traversal), then serves a local utility
+    on 127.0.0.1. Moving generated folders to Trash is explicit, recoverable, and only accepts paths from
+    the latest scan.
+
+    Options:
+      --demo      Serve a realistic sample workspace instead of scanning. Moves are simulated; nothing on
+                  disk is touched. Useful for trying it out and for screenshots.
+      --no-open   Don't open a browser; just print the address.
+      -h, --help  Show this help.
+    """
+
+@derive(Eq, Show)
+pub enum Command {
+    Help
+    Invalid { unknown: Vec<str> }
+    Serve { paths: Vec<str>, demo: bool, open: bool }
+}
+
+pub fn parse_command(args: Vec<str>) -> Command {
+    let flags = [arg.clone() for arg in args if arg.starts_with("-")]
+    let paths = [arg.clone() for arg in args if !arg.starts_with("-")]
+    if flags.contains("--help") || flags.contains("-h") { return .Help }
+    let unknown = [flag.clone() for flag in flags if flag != "--demo" && flag != "--no-open"]
+    let demo = flags.contains("--demo")
+    if !unknown.is_empty() || (paths.is_empty() && !demo) { return .Invalid(unknown) }
+    .Serve { paths, demo, open: !flags.contains("--no-open") }
+}
+
+/// Opens `url` in the default browser. Without a desktop opener (a server or container) nothing happens:
+/// the printed address still works. The shell leaves the opener running and returns at once, since some
+/// openers stay in the foreground as long as the browser does.
+priv fn open_browser(url: str) needs { std.sys.Process, std.sys.Stdio } {
+    let opener = if std.os.target() is .MacOs { "open" } else { "xdg-open" }
+    let command = std.sys.command("/bin/sh")
+    for arg in ["-c", "\"$$1\" \"$$2\" >/dev/null 2>&1 &", "sh", opener, url.clone()] { std.sys.arg(mut command, arg) }
+    if (try std.sys.Process.run_status(command)) is .Err(e) { std.sys.Stdio.eprintln("Could not open a browser: $e") }
+}
+
+priv fn announce(label: str, url: str, open: bool) needs { std.sys.Stdio, std.sys.Process } {
+    std.sys.Stdio.write_out("Worktree Diet$label is running at $url\n") ?? ()
+    if open { open_browser(url) }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.FsSys, RealPathSys, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        match parse_command(std.os.args()) {
+            .Help => {
+                std.sys.Stdio.write_out(USAGE) ?? ()
+                0
+            }
+            .Invalid(unknown) => {
+                if !unknown.is_empty() { std.sys.Stdio.eprintln("Unknown option: ${std.text.join(unknown, ", ")}\n") }
+                std.sys.Stdio.eprintln(USAGE)
+                1
+            }
+            .Serve { paths, demo, open } => try {
+                if demo {
+                    provide { Workspace.Demo } { serve({ url => announce(" (demo)", url, open) })? }
+                } else {
+                    let cwd = std.sys.cwd()?
+                    let roots = [std.path.normalize(std.path.join(cwd, path)) for path in paths]
+                    let trash_root = std.path.join(std.sys.home_dir() ?? cwd, ".Trash/Worktree Diet")
+                    provide { Workspace.Disk(move roots, move trash_root) } { serve({ url => announce("", url, open) })? }
+                }
+                0
+            } catch {
+                std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("worktree-diet: $path: $kind"); 1 }
+                ServeFailed { message } => { std.sys.Stdio.eprintln("worktree-diet: $message"); 1 }
+            }
+        }
+    }
+}

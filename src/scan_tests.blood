@@ -1,0 +1,266 @@
+namespace diet
+
+test "discovers linked worktrees, classifies real files and reports dirty state" {
+    provide { TestHost } {
+        let t = std.r#test.TempDir.with_prefix("diet")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = make_repository(t.path(), "repo")?
+        put(root, "node_modules/package.bin", "12345")?
+        put(root, "dist/bundle.js", "1234")?
+        put(root, ".turbo/cache.bin", "123")?
+        put(root, "source.ts", "12")?
+        put(linked_worktree(root), "changed.txt", "dirty")?
+        let report = scan_workspace([root.clone()])
+        assert report.worktrees.len() == 2
+        assert report.totals.dependencies == 5
+        assert report.totals.build_output == 4
+        assert report.totals.caches == 3
+        assert report.generated_bytes == 12
+        assert report.generated_allocated_bytes > 0
+        assert record_at(report, linked_worktree(root))?.status == .Dirty
+        assert record_at(report, linked_worktree(root))?.branch == "feature"
+        assert generated_names(record_at(report, root)?) == [".turbo", "dist", "node_modules"]
+    }
+}
+
+test "finds repositories below several parents and lists shared worktrees once" {
+    provide { TestHost } {
+        let t = std.r#test.TempDir.with_prefix("diet")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let first = make_repository(t.path(), "first")?
+        let second = make_repository(t.path(), "second")?
+        put(linked_worktree(first), "dist/artifact.bin", "generated")?
+        let report = scan_workspace([t.path(), first.clone(), linked_worktree(second)])
+        assert report.repositories.len() == 2
+        assert report.worktrees.len() == 4
+        assert report.generated_bytes == 9
+    }
+}
+
+test "prefers repositories inside a parent even when that parent sits in another repository" {
+    provide { TestHost } {
+        let t = std.r#test.TempDir.with_prefix("diet")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        git(t.path(), ["init"])?
+        let nested = make_repository(t.join("repositories")?, "nested")?
+        let report = scan_workspace([t.join("repositories")?])
+        assert report.repositories.len() == 1
+        assert report.repositories[0].path == nested
+        assert report.worktrees.len() == 2
+    }
+}
+
+test "a path inside a repository scans that repository" {
+    provide { TestHost } {
+        let t = std.r#test.TempDir.with_prefix("diet")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = make_repository(t.path(), "repo")?
+        put(root, "packages/app/main.ts", "x")?
+        let report = scan_workspace([std.path.join(root, "packages/app")])
+        assert report.repositories.len() == 1 && report.repositories[0].path == root
+    }
+}
+
+test "a missing path and a folder without repositories are not errors" {
+    provide { TestHost } {
+        let t = std.r#test.TempDir.with_prefix("diet")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let report = scan_workspace([t.path(), t.join("missing")?])
+        assert report.repositories.is_empty() && report.worktrees.is_empty()
+        assert has_warning(report.warnings, t.join("missing")?, "Path does not exist")
+    }
+}
+
+test "looks for repositories four levels down, not five" {
+    provide { TestHost } {
+        let t = std.r#test.TempDir.with_prefix("diet")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let near = make_repository(t.join("a/b/c")?, "near")?
+        let _ = make_repository(t.join("a/b/c/d")?, "far")?
+        let report = scan_workspace([t.path()])
+        assert [repository.path.clone() for repository in report.repositories] == [near]
+    }
+}
+
+test "a linked worktree nested in its parent is measured once, as its own" {
+    provide { TestHost } {
+        let t = std.r#test.TempDir.with_prefix("diet")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = make_repository(t.path(), "repo")?
+        put(root, "parent.txt", "parent")?
+        put(linked_worktree(root), "linked.txt", "linked")?
+        let report = scan_workspace([root.clone()])
+        assert record_at(report, root)?.sizes.source_other == "main\nparent".len()
+        assert record_at(report, linked_worktree(root))?.sizes.source_other == "main\nlinked".len()
+    }
+}
+
+test "a worktree nested inside another repository is counted once" {
+    provide { TestHost } {
+        let t = std.r#test.TempDir.with_prefix("diet")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let outer = make_repository(t.path(), "outer")?
+        let other = make_repository(t.path(), "other")?
+        let nested = std.path.join(outer, "vendored")
+        git(other, ["worktree", "add", "-b", "nested", nested.clone()])?
+        put(nested, "node_modules/big.bin", "0123456789")?
+        let report = scan_workspace([t.path()])
+        assert report.generated_bytes == 10
+        assert generated_names(record_at(report, nested)?) == ["node_modules"]
+        assert record_at(report, outer)?.generated_directories.is_empty()
+    }
+}
+
+test "lists only outermost generated folders" {
+    provide { TestHost } {
+        let t = std.r#test.TempDir.with_prefix("diet")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = make_repository(t.path(), "repo")?
+        put(root, "node_modules/package/dist/index.js", "dependency")?
+        put(root, "packages/web/dist/assets/bundle.js", "build")?
+        put(root, "packages/docs/dist/bundle.js", "docs")?
+        let folders = record_at(scan_workspace([root.clone()]), root)?.generated_directories
+        assert [folder.path.clone() for folder in folders] == [
+            std.path.join(root, "node_modules"), std.path.join(root, "packages/docs/dist"), std.path.join(root, "packages/web/dist"),
+        ]
+        assert folders[0].logical_bytes == 10 && folders[0].category == .Dependencies
+    }
+}
+
+test "a file hardlinked within a worktree counts once" {
+    provide { TestHost } {
+        let t = std.r#test.TempDir.with_prefix("diet")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = make_repository(t.path(), "repo")?
+        put(root, "node_modules/a/package.bin", std.text.repeat("x", 2048))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "dist"))?
+        hardlink(std.path.join(root, "node_modules/a/package.bin"), std.path.join(root, "dist/copy.bin"))?
+        let report = scan_workspace([root.clone()])
+        assert report.generated_bytes == 2048
+        // `dist` sorts first, so it owns the bytes.
+        assert report.totals.build_output == 2048 && report.totals.dependencies == 0
+    }
+}
+
+test "a file hardlinked across worktrees belongs to its first path on every scan" {
+    provide { TestHost } {
+        let t = std.r#test.TempDir.with_prefix("diet")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = make_repository(t.path(), "repo")?
+        let linked = linked_worktree(root)
+        put(root, "node_modules/shared.bin", std.text.repeat("x", 4096))?
+        std.sys.Fs.make_dir_all(std.path.join(linked, "node_modules"))?
+        hardlink(std.path.join(root, "node_modules/shared.bin"), std.path.join(linked, "node_modules/shared.bin"))?
+        // "<root>/feature worktree/…" sorts before "<root>/node_modules/…", so the linked worktree owns it.
+        for _ in 0..5 {
+            let report = scan_workspace([root.clone()])
+            assert record_at(report, linked)?.generated_bytes == 4096
+            assert record_at(report, root)?.generated_bytes == 0
+        }
+    }
+}
+
+test "notes symbolic links instead of following them" {
+    provide { TestHost } {
+        let t = std.r#test.TempDir.with_prefix("diet")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = make_repository(t.path(), "repo")?
+        put(root, "outside/large.bin", std.text.repeat("x", 4096))?
+        std.sys.Fs.symlink(std.path.join(root, "outside"), std.path.join(root, "node_modules"))?
+        let report = scan_workspace([root.clone()])
+        assert report.totals.dependencies == 0
+        assert has_warning(report.warnings, std.path.join(root, "node_modules"), "symbolic link")
+    }
+}
+
+test "a worktree whose folder was deleted without pruning becomes a note" {
+    provide { TestHost } {
+        let t = std.r#test.TempDir.with_prefix("diet")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = make_repository(t.path(), "repo")?
+        std.sys.Fs.remove_tree(linked_worktree(root))?
+        let report = scan_workspace([root.clone()])
+        assert [record.path.clone() for record in report.worktrees] == [root.clone()]
+        assert has_warning(report.warnings, linked_worktree(root), "Worktree folder is missing")
+    }
+}
+
+test "a repository Git cannot read becomes a note and the others still scan" {
+    provide { TestHost } {
+        let t = std.r#test.TempDir.with_prefix("diet")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let healthy = make_repository(t.path(), "healthy")?
+        put(t.path(), "broken/.git", "gitdir: /nonexistent/worktree\n")?
+        let report = scan_workspace([t.path()])
+        assert [repository.path.clone() for repository in report.repositories] == [healthy]
+        assert has_warning(report.warnings, real_path(t.join("broken")?)?, "Could not read this repository")
+    }
+}
+
+test "never offers a generated folder that contains another worktree" {
+    provide { TestHost } {
+        let t = std.r#test.TempDir.with_prefix("diet")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = make_repository(t.path(), "repo")?
+        let build = std.path.join(root, "build")
+        git(root, ["worktree", "add", "-b", "hotfix", std.path.join(build, "hotfix")])?
+        put(build, "output.js", "built")?
+        let report = scan_workspace([root.clone()])
+        assert record_at(report, root)?.generated_directories.is_empty()
+        assert has_warning(report.warnings, build, "contains the worktree")
+    }
+}
+
+test "never offers a generated folder that holds an independent repository" {
+    provide { TestHost } {
+        let t = std.r#test.TempDir.with_prefix("diet")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = make_repository(t.path(), "repo")?
+        let build = std.path.join(root, "build")
+        put(build, "experiment/notes.txt", "uncommitted")?
+        git(std.path.join(build, "experiment"), ["init"])?
+        put(build, "output.js", std.text.repeat("x", 1000))?
+        let report = scan_workspace([root.clone()])
+        let main = record_at(report, root)?
+        assert main.generated_directories.is_empty()
+        // Its bytes count as source, so the totals match what a move would free.
+        assert main.generated_bytes == 0
+        assert main.sizes.source_other == "main\n".len() + "uncommitted".len() + 1000
+        assert has_warning(report.warnings, build, "contains a Git repository")
+    }
+}
+
+test "a path typed in another letter case names the same worktree" {
+    provide { TestHost } {
+        let t = std.r#test.TempDir.with_prefix("diet")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = make_repository(t.path(), "repo")?
+        let typed = std.path.join(t.path(), "REPO")
+        // Only on a case-insensitive volume, the macOS default, does this path exist.
+        if std.sys.Fs.exists(typed)? {
+            let report = scan_workspace([typed, root.clone()])
+            assert report.repositories.len() == 1 && report.repositories[0].path == root
+            assert report.repositories[0].id == std.path.join(root, ".git")
+        } else {
+            assert real_path(root)? == root
+        }
+    }
+}
+
+test "reads branches, detached and bare entries, and ignores extra attributes" {
+    let output = std.text.join([
+        "worktree /repo.git\nbare",
+        "worktree /work/main\nHEAD 1111\nbranch refs/heads/main",
+        "worktree /work/feature/refs/heads\nHEAD 2222\nbranch refs/heads/feature/refs/heads",
+        "worktree /work/detached\nHEAD 3333\ndetached",
+        "worktree /work/gone\nHEAD 4444\nbranch refs/heads/gone\nprunable gitdir file points to non-existent location",
+        "",
+    ], "\n\n")
+    assert parse_worktree_list(output) == [
+        ListedWorktree { path: "/repo.git", branch: "Detached HEAD", bare: true },
+        ListedWorktree { path: "/work/main", branch: "main", bare: false },
+        ListedWorktree { path: "/work/feature/refs/heads", branch: "feature/refs/heads", bare: false },
+        ListedWorktree { path: "/work/detached", branch: "Detached HEAD", bare: false },
+        ListedWorktree { path: "/work/gone", branch: "gone", bare: false },
+    ]
+}

@@ -1,0 +1,167 @@
+namespace diet
+
+test "moves scanned generated folders and nothing else" {
+    provide { TestHost } {
+        let t = std.r#test.TempDir.with_prefix("diet")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = make_repository(t.path(), "repo")?
+        put(root, "dist/bundle", "artifact")?
+        put(root, "keep.txt", "source")?
+        let report = scan_workspace([root.clone()])
+        let result = move_generated_directories(report, root, .None, t.join("trash")?)?
+        assert result.moved.len() == 1 && result.warnings.is_empty()
+        assert std.sys.Fs.read_text(std.path.join(root, "keep.txt"))? == "source"
+        assert !std.sys.Fs.exists(std.path.join(root, "dist"))?
+        assert std.sys.Fs.read_text(std.path.join(result.moved[0].to, "bundle"))? == "artifact"
+    }
+}
+
+test "moves only confirmed folders that are still in the scan" {
+    provide { TestHost } {
+        let t = std.r#test.TempDir.with_prefix("diet")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = make_repository(t.path(), "repo")?
+        put(root, "dist/file", "dist")?
+        put(root, "node_modules/file", "node_modules")?
+        let report = scan_workspace([root.clone()])
+        let dist = std.path.join(root, "dist")
+        let next = std.path.join(root, ".next")
+        let result = move_generated_directories(report, root, .Some([dist.clone(), next.clone()]), t.join("trash")?)?
+        assert [move_.from.clone() for move_ in result.moved] == [dist]
+        assert result.warnings == [ScanWarning { path: next, message: "Skipped because it is no longer in the latest scan" }]
+        assert std.sys.Fs.read_text(std.path.join(root, "node_modules/file"))? == "node_modules"
+    }
+}
+
+test "refuses a worktree the scan did not return" {
+    provide { TestHost } {
+        let t = std.r#test.TempDir.with_prefix("diet")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = make_repository(t.path(), "repo")?
+        put(root, "dist/bundle", "artifact")?
+        let report = scan_workspace([root.clone()])
+        for path in [t.path(), "/elsewhere", ""] {
+            let refused = try move_generated_directories(report, path, .None, t.join("trash")?)
+            assert refused is .Err(e) && e.message == NOT_SCANNED
+        }
+        assert std.sys.Fs.exists(std.path.join(root, "dist/bundle"))?
+    }
+}
+
+test "skips a folder whose parent was swapped for a symlink after the scan" {
+    provide { TestHost } {
+        let t = std.r#test.TempDir.with_prefix("diet")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = make_repository(t.path(), "repo")?
+        put(root, "packages/app/dist/bundle", "inside")?
+        let report = scan_workspace([root.clone()])
+        put(t.path(), "outside/app/dist/bundle", "outside")?
+        std.sys.Fs.rename(std.path.join(root, "packages"), std.path.join(root, "packages-moved"))?
+        std.sys.Fs.symlink(t.join("outside")?, std.path.join(root, "packages"))?
+        let result = move_generated_directories(report, root, .None, t.join("trash")?)?
+        assert result.moved.is_empty()
+        assert result.warnings.len() == 1 && result.warnings[0].message.contains("location changed")
+        assert std.sys.Fs.read_text(t.join("outside/app/dist/bundle")?)? == "outside"
+    }
+}
+
+test "skips a folder that became a symlink or a file after the scan" {
+    provide { TestHost } {
+        let t = std.r#test.TempDir.with_prefix("diet")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = make_repository(t.path(), "repo")?
+        put(root, "dist/bundle", "x")?
+        put(root, "build/bundle", "x")?
+        let report = scan_workspace([root.clone()])
+        put(t.path(), "outside/keep", "keep")?
+        std.sys.Fs.remove_tree(std.path.join(root, "dist"))?
+        std.sys.Fs.symlink(t.join("outside")?, std.path.join(root, "dist"))?
+        std.sys.Fs.remove_tree(std.path.join(root, "build"))?
+        put(root, "build", "now a file")?
+        let result = move_generated_directories(report, root, .None, t.join("trash")?)?
+        assert result.moved.is_empty()
+        assert result.warnings.len() == 2 && result.warnings.all({ w => w.message.contains("no longer a real directory") })
+        assert std.sys.Fs.read_text(t.join("outside/keep")?)? == "keep"
+    }
+}
+
+test "makes no Trash folder when nothing moves" {
+    provide { TestHost } {
+        let t = std.r#test.TempDir.with_prefix("diet")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = make_repository(t.path(), "repo")?
+        put(root, "dist/bundle", "artifact")?
+        let report = scan_workspace([root.clone()])
+        std.sys.Fs.remove_tree(std.path.join(root, "dist"))?
+        let result = move_generated_directories(report, root, .None, t.join("trash")?)?
+        assert result.moved.is_empty() && result.warnings.len() == 1
+        assert !std.sys.Fs.exists(t.join("trash")?)?
+    }
+}
+
+test "refuses a folder that contains a worktree even if a report lists it" {
+    provide { TestHost } {
+        let t = std.r#test.TempDir.with_prefix("diet")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = make_repository(t.path(), "repo")?
+        let build = std.path.join(root, "build")
+        let hotfix = std.path.join(build, "hotfix")
+        git(root, ["worktree", "add", "-b", "hotfix", hotfix.clone()])?
+        put(hotfix, "uncommitted.txt", "work in progress")?
+        let report = scan_workspace([root.clone()])
+        let outside = GeneratedDirectory { path: t.path(), name: "t", category: .Caches, logical_bytes: 5, allocated_bytes: 5 }
+        for record in mut report.worktrees {
+            if record.path == root {
+                record.generated_directories = [
+                    GeneratedDirectory { path: build.clone(), name: "build", category: .BuildOutput, logical_bytes: 5, allocated_bytes: 5 },
+                    outside.clone(),
+                ]
+            }
+        }
+        let result = move_generated_directories(report, root, .None, t.join("trash")?)?
+        assert result.moved.is_empty()
+        assert has_warning(result.warnings, build, "contains the worktree")
+        assert has_warning(result.warnings, t.path(), "outside the scanned worktree")
+        assert std.sys.Fs.read_text(std.path.join(hotfix, "uncommitted.txt"))? == "work in progress"
+    }
+}
+
+test "refuses a folder that gained a repository or worktree after the scan" {
+    provide { TestHost } {
+        let t = std.r#test.TempDir.with_prefix("diet")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = make_repository(t.path(), "repo")?
+        put(root, "dist/nested/file.js", "dist")?
+        put(root, "node_modules/nested/file.js", "node_modules")?
+        let report = scan_workspace([root.clone()])
+        assert generated_names(record_at(report, root)?) == ["dist", "node_modules"]
+        // After the scan: a linked worktree appears inside dist, and an independent repository in node_modules.
+        git(root, ["worktree", "add", "-b", "late", std.path.join(root, "dist/late")])?
+        put(root, "dist/late/work.txt", "uncommitted")?
+        git(std.path.join(root, "node_modules/nested"), ["init"])?
+        let result = move_generated_directories(report, root, .None, t.join("trash")?)?
+        assert result.moved.is_empty()
+        assert result.warnings.len() == 2 && result.warnings.all({ w => w.message.contains("contains a Git repository") })
+        assert std.sys.Fs.read_text(std.path.join(root, "dist/late/work.txt"))? == "uncommitted"
+        assert std.sys.Fs.read_text(std.path.join(root, "node_modules/nested/file.js"))? == "node_modules"
+    }
+}
+
+test "refuses a folder it cannot fully check" {
+    provide { TestHost } {
+        let t = std.r#test.TempDir.with_prefix("diet")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = make_repository(t.path(), "repo")?
+        put(root, "dist/secret/file", "x")?
+        let report = scan_workspace([root.clone()])
+        let secret = std.path.join(root, "dist/secret")
+        let locked = std.sys.command("chmod")
+        for arg in ["000", secret.clone()] { std.sys.arg(mut locked, arg) }
+        let _ = std.sys.Process.run(locked)?
+        let result = move_generated_directories(report, root, .None, t.join("trash")?)?
+        locked.args[0] = "700"
+        let _ = std.sys.Process.run(locked)?
+        assert result.moved.is_empty()
+        assert has_warning(result.warnings, std.path.join(root, "dist"), "Could not move directory")
+    }
+}

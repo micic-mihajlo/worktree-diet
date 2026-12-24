@@ -1,6 +1,6 @@
-import type { WorktreeRecord } from "../scanner.ts";
 import { age, byteParts, escapeHtml, formatBytes, formatDate } from "./format.ts";
 import { categoryLabels, folderLabel, locationLine, stateLabels, verdict } from "./model.ts";
+import type { WorktreeRecord } from "./report.ts";
 
 const statusLabels: Record<WorktreeRecord["status"], string> = {
   clean: "Clean",

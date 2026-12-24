@@ -8,7 +8,7 @@ import {
   locationLine,
   verdict,
 } from "../src/public/model.ts";
-import type { ActivityCause, WorktreeRecord } from "../src/scanner.ts";
+import type { ActivityCause, WorktreeRecord } from "../src/public/report.ts";
 import { DAY, now, record } from "./records.ts";
 
 describe("byte formatting", () => {

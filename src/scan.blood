@@ -1,0 +1,227 @@
+/// Finds repositories and their worktrees, then measures and classifies each one.
+namespace diet
+
+/// How far below a given path repositories are looked for.
+pub const DISCOVERY_MAX_DEPTH: u64 = 4
+/// Git processes running at once.
+priv const GIT_CONCURRENCY: u64 = 8
+
+/// Runs `git -C <directory> <args>` for each pair, a few at a time; results keep the input order.
+priv fn run_git(calls: Vec<(str, Vec<str>)>) -> Vec<Result<str, str>> needs { std.sys.Process } {
+    let commands = Vec.with_capacity<std.sys.Command>(calls.len())
+    for (directory, args) in calls {
+        let command = std.sys.command("git")
+        std.sys.arg(mut command, "-C")
+        std.sys.arg(mut command, directory)
+        for a in args { std.sys.arg(mut command, a) }
+        commands.push(move command)
+    }
+    try {
+        let outputs = std.sys.run_capture_batch(commands, GIT_CONCURRENCY)?
+        [git_result(output) for output in outputs]
+    } catch {
+        e => [Result<str, str>.Err("$e") for _ in calls]
+    }
+}
+
+priv fn git_result(output: std.sys.BytesOutput) -> Result<str, str> {
+    if output.spawn is .Some(e) { return .Err("$e") }
+    if output.status is .Code(0) { return .Ok(std.text.from_utf8_lossy(output.stdout)) }
+    let message = std.text.from_utf8_lossy(output.stderr).trim()
+    if !message.is_empty() { return .Err(message) }
+    .Err(match output.status {
+        .Code(code) => "git exited with $code"
+        _ => "git did not finish"
+    })
+}
+
+@derive(Eq, Show)
+pub struct ListedWorktree { pub path: str, pub branch: str, pub bare: bool }
+
+/// Reads `git worktree list --porcelain`.
+pub fn parse_worktree_list(output: str) -> Vec<ListedWorktree> {
+    let records: Vec<ListedWorktree> = []
+    for block in output.split("\n\n") {
+        let record = ListedWorktree { path: "", branch: "Detached HEAD", bare: false }
+        for line in block.split("\n") {
+            if line.starts_with("worktree ") {
+                record.path = line["worktree ".len()..].clone()
+            } else if line.starts_with("branch refs/heads/") {
+                record.branch = line["branch refs/heads/".len()..].clone()
+            } else if line.starts_with("branch ") {
+                record.branch = line["branch ".len()..].clone()
+            } else if line == "bare" {
+                record.bare = true
+            }
+        }
+        if !record.path.is_empty() { records.push(move record) }
+    }
+    records
+}
+
+/// The repositories below `root`, not looking inside them, inside generated folders or through links.
+priv fn discover(root: str, mut warnings: Vec<ScanWarning>) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let found: Vec<str> = []
+    let level: Vec<str> = [root.clone()]
+    for depth in 0..=DISCOVERY_MAX_DEPTH {
+        // One level at a time, its directories in parallel.
+        let listings = std.tasks.par_map_dynamic(level.view_of(), 16) { dir => try std.sys.Fs.list(dir) }
+        let next: Vec<str> = []
+        for i in 0..level.len() {
+            match listings[i] {
+                .Err(e) => warnings.push(ScanWarning { path: level[i].clone(), message: "Could not discover repositories: ${e.kind}" })
+                .Ok(entries) => {
+                    if entries.any({ e => e.name == ".git" && e.kind is .Dir | .File }) {
+                        found.push(level[i].clone())
+                    } else if depth < DISCOVERY_MAX_DEPTH {
+                        for e in entries {
+                            if e.kind is .Dir && e.name != ".git" && generated_category(e.name) is .None {
+                                next.push(std.path.join(level[i], e.name))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        level = move next
+    }
+    found
+}
+
+/// The repository each path belongs to, named by its Git common directory.
+priv fn identify(paths: Vec<str>) -> Vec<Result<Repository, str>> needs { std.sys.Fs, RealPathSys, std.sys.Process } {
+    let outputs = run_git([(path.clone(), ["rev-parse", "--git-common-dir", "--show-toplevel"]) for path in paths])
+    let identities: Vec<Result<Repository, str>> = []
+    for i in 0..paths.len() {
+        identities.push(match outputs[i] {
+            .Err(message) => .Err(message.clone())
+            .Ok(output) => {
+                let lines = output.trim().split("\n")
+                try {
+                    // The common directory is relative to the path Git ran in.
+                    let id = real_path(std.path.join(paths[i], lines[0]))?
+                    let path = real_path(lines[lines.len() - 1])?
+                    Result<Repository, str>.Ok(Repository { id, path })
+                } catch {
+                    e => .Err("$e")
+                }
+            }
+        })
+    }
+    identities
+}
+
+/// A worktree Git lists whose folder exists.
+priv struct Checkout { priv repository: u64, priv path: str, priv branch: str }
+
+/// Scans `inputs` (absolute paths): each a repository, a worktree, or a parent of some.
+pub fn scan_workspace(inputs: Vec<str>) -> ScanReport
+    needs { std.sys.Fs, RealPathSys, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.os.Libc, walk.DarwinBulkSys }
+{
+    let warnings: Vec<ScanWarning> = []
+    let candidates: Vec<str> = []
+    for input in inputs {
+        let .Ok(root) = try real_path(input) else {
+            warnings.push(ScanWarning { path: input.clone(), message: "Path does not exist" })
+            continue
+        }
+        let found = discover(root, mut warnings)
+        // A path inside a repository (rather than a parent of repositories) still counts.
+        if found.is_empty() && identify([root.clone()])[0] is .Ok(_) { found.push(move root) }
+        candidates.append_move(move found)
+    }
+    candidates.sort()
+    candidates.dedup()
+
+    // Several candidates can be worktrees of one repository; list each repository once.
+    let repositories: Vec<Repository> = []
+    let listed_from: Vec<str> = []
+    let identities = identify(candidates)
+    for i in 0..candidates.len() {
+        match identities[i] {
+            .Err(message) => warnings.push(ScanWarning { path: candidates[i].clone(), message: "Could not read this repository: $message" })
+            .Ok(repository) => if !repositories.any({ known => known.id == repository.id }) {
+                repositories.push(repository.clone())
+                listed_from.push(candidates[i].clone())
+            }
+        }
+    }
+
+    let checkouts: Vec<Checkout> = []
+    let listings = run_git([(path.clone(), ["worktree", "list", "--porcelain"]) for path in listed_from])
+    let listing_warnings: Vec<ScanWarning> = []
+    for i in 0..listings.len() {
+        match listings[i] {
+            .Err(message) => listing_warnings.push(ScanWarning { path: listed_from[i].clone(), message: "Could not list worktrees: $message" })
+            .Ok(output) => {
+                let first = checkouts.len()
+                for worktree in parse_worktree_list(output) {
+                    if worktree.bare { continue }
+                    match try real_path(worktree.path) {
+                        .Ok(path) => if !checkouts.any({ known => known.path == path }) {
+                            checkouts.push(Checkout { repository: i, path, branch: worktree.branch.clone() })
+                        }
+                        .Err(_) => listing_warnings.push(ScanWarning {
+                            path: worktree.path.clone(),
+                            message: "Worktree folder is missing; `git worktree prune` removes the stale entry",
+                        })
+                    }
+                }
+                // Git lists the main worktree first, so it names the repository.
+                if checkouts.len() > first { repositories[i].path = checkouts[first].path.clone() }
+            }
+        }
+    }
+    warnings.append_move(move listing_warnings)
+
+    let paths = [checkout.path.clone() for checkout in checkouts]
+    let git_calls: Vec<(str, Vec<str>)> = []
+    for path in paths {
+        git_calls.push((path.clone(), ["status", "--porcelain"]))
+        git_calls.push((path.clone(), ["log", "-1", "--format=%ct"]))
+    }
+    // Git reads each worktree while its files are measured.
+    let (measurements, git) = scope {
+        let measuring = fork { measure_worktrees(paths) }
+        let git = run_git(git_calls)
+        (std.tasks.Task.join_ok(move measuring), git)
+    }
+
+    let now_ms = wall_ms()
+    let records: Vec<WorktreeRecord> = []
+    for measured in move measurements {
+        let i = records.len()
+        let checkout = checkouts[i]
+        let Measurement { logical, allocated, generated_directories, warnings: notes } = move measured
+        let status: GitStatus = match git[i * 2] {
+            .Ok(output) => if output.trim().is_empty() { .Clean } else { .Dirty }
+            .Err(message) => {
+                notes.push(ScanWarning { path: checkout.path.clone(), message: "Could not read Git status: $message" })
+                .Unknown
+            }
+        }
+        let last_commit_at: Option<u64> = match git[i * 2 + 1] {
+            .Ok(output) => (try std.num.parse_u64(output.trim())).ok().map({ move seconds => seconds * 1000 })
+            .Err(message) => {
+                notes.push(ScanWarning { path: checkout.path.clone(), message: "Could not read last commit: $message" })
+                .None
+            }
+        }
+        let record = WorktreeRecord {
+            repository_id: repositories[checkout.repository].id.clone(),
+            repository_path: repositories[checkout.repository].path.clone(),
+            branch: checkout.branch.clone(),
+            path: checkout.path.clone(),
+            status, last_commit_at,
+            sizes: logical, allocated_sizes: allocated,
+            generated_directories, warnings: notes,
+        }
+        record.summarize(now_ms)
+        records.push(move record)
+    }
+    repositories.sort_by { a, b => a.path.cmp(b.path) }
+    build_report(inputs.clone(), move repositories, move records, move warnings, now_ms)
+}
+
+/// Milliseconds since the Unix epoch.
+pub fn wall_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }

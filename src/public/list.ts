@@ -1,6 +1,6 @@
-import type { WorktreeRecord } from "../scanner.ts";
 import { age, formatBytes } from "./format.ts";
 import { locationLine, stateLabels } from "./model.ts";
+import type { WorktreeRecord } from "./report.ts";
 
 const INTRO_ROWS = 14;
 const ROW_CELL_PITCH = 8; // must match the .size-bar mask in styles.css

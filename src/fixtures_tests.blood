@@ -1,0 +1,57 @@
+/// Real temporary Git repositories for the tests beside this file.
+namespace diet
+
+/// Everything the disk workspace needs, for real.
+bundle TestHost = { std.sys.Host, RealPathSys, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks }
+
+priv fn git(directory: str, args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    // Through `git_command`, or these commits would land in the real repository when a Git hook runs the tests.
+    let all: Vec<str> = ["-c", "user.name=Diet Test", "-c", "user.email=diet@example.test"]
+    all.append_cloned(args)
+    let _ = std.sys.Process.run(git_command(directory, all))?
+}
+
+/// Writes a file, making the folders above it.
+priv fn put(root: str, rel: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(root, rel)
+    if std.path.parent_view_in(std.path.host_flavor(), path) is .Some(parent) { std.sys.Fs.make_dir_all(parent)? }
+    std.sys.write_text(path, text)?
+}
+
+/// A repository `parent/name` with one commit and a linked worktree at `<root>/feature worktree`.
+/// Returns its canonical path.
+priv fn make_repository(
+    parent: str, name: str,
+) -> str needs { std.sys.Fs, RealPathSys, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let made = std.path.join(parent, name)
+    std.sys.Fs.make_dir_all(made)?
+    let root = real_path(made)?
+    git(root, ["init", "-b", "main"])?
+    put(root, "README.md", "main\n")?
+    git(root, ["add", "README.md"])?
+    git(root, ["commit", "-m", "initial"])?
+    git(root, ["worktree", "add", "-b", "feature", linked_worktree(root)])?
+    root
+}
+
+priv fn linked_worktree(root: str) -> str { std.path.join(root, "feature worktree") }
+
+priv fn hardlink(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.link_os(std.path.OsPath.from_str(from), std.path.OsPath.from_str(to))?
+}
+
+/// The record at `path`, which the test knows was scanned.
+priv fn record_at(report: ScanReport, path: str) -> WorktreeRecord fails { NotFound } {
+    report.worktrees.find({ record => record.path == path }) ?? fail NotFound {}
+}
+
+/// Names of a worktree's generated folders, sorted.
+priv fn generated_names(record: WorktreeRecord) -> Vec<str> {
+    let names = [folder.name.clone() for folder in record.generated_directories]
+    names.sort()
+    names
+}
+
+priv fn has_warning(warnings: Vec<ScanWarning>, path: str, text: str) -> bool {
+    warnings.any({ warning => warning.path == path && warning.message.contains(text) })
+}

@@ -1,0 +1,17 @@
+Package {
+    name: "worktree-diet"
+    version: "0.3.0"
+    src: "src"
+    entry: "diet.main"
+    toolchain: "0.0.22"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+    ffi: Ffi { symbols: ["realpath"] }
+}

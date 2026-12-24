@@ -1,5 +1,7 @@
-node_modules/
 build/
+.blood/
+page/target/
+# Generated from page/ by scripts/embed_page.blood
+src/page_files/
 .DS_Store
-coverage/
 .lazyweb/

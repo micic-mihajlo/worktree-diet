@@ -1,0 +1,86 @@
+// Writes every gzipped file under a folder into a Blood source file as constants, so the executable carries
+// the whole page: `blood run scripts/embed_page.blood -- build/page src/page_files`.
+
+/// Blood refuses constants of several megabytes and source files over 16 MB, so longer files are split.
+const MAX_PART: u64 = 1024 * 1024
+
+fn gzipped_files(folder: str, prefix: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(std.path.join(folder, prefix))? {
+        let path = std.path.join(prefix, entry.name)
+        if entry.kind == .Dir { gzipped_files(folder, path, mut out)? } else if path.ends_with(".gz") { out.push(path) }
+    }
+}
+
+fn content_type(path: str) -> str {
+    if path.ends_with(".html") { return "text/html; charset=utf-8" }
+    if path.ends_with(".js") { return "text/javascript; charset=utf-8" }
+    if path.ends_with(".wasm") { return "application/wasm" }
+    if path.ends_with(".woff2") { return "font/woff2" }
+    if path.ends_with(".txt") { return "text/plain; charset=utf-8" }
+    "application/octet-stream"
+}
+
+/// `data` as the inside of a byte string literal.
+fn push_escaped(mut out: std.bytes.Bytes, data: [u8]) {
+    let hex = "0123456789abcdef"
+    for b in data {
+        if b >= 32 && b < 127 && b != '"' && b != '\\' && b != '$' {
+            out.push_byte(b)
+        } else {
+            out.push_str("\\x")
+            out.push_byte(hex.byte((b >> 4).to_u64()))
+            out.push_byte(hex.byte((b & 15).to_u64()))
+        }
+    }
+}
+
+fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let args = std.os.args()
+            let source = args[0].clone()
+            let target = args[1].clone()
+            let files: Vec<str> = []
+            gzipped_files(source, "", mut files)?
+            files.sort()
+            std.sys.Fs.make_dir_all(target)?
+            let paths: Vec<str> = []
+            let arms = std.bytes.Bytes.new()
+            let parts: u64 = 0
+            let total: u64 = 0
+            for file in files {
+                let bytes = std.sys.Fs.read(std.path.join(source, file))?
+                let name = file[0..file.len() - 3]
+                let path = if name == "index.html" { "/" } else { "/$name" }
+                paths.push("\"$path\"")
+                arms.push_str("        \"$path\" => {\n            let file = std.bytes.Bytes.with_capacity(${bytes.len()})\n")
+                let start: u64 = 0
+                while start < bytes.len() {
+                    let end = std.num.min(start + MAX_PART, bytes.len())
+                    let part = std.bytes.Bytes.new()
+                    part.push_str("namespace diet\n\npub const PAGE_PART_$parts: [u8; ${end - start}] = b\"")
+                    push_escaped(mut part, bytes[start..end])
+                    part.push_str("\"\n")
+                    std.sys.Fs.write(std.path.join(target, "part_$parts.blood"), std.bytes.Bytes.into_vec(move part))?
+                    arms.push_str("            file.push_bytes(PAGE_PART_$parts)\n")
+                    parts += 1
+                    start = end
+                }
+                arms.push_str("            .Some((\"${content_type(name)}\", std.bytes.Bytes.into_vec(move file)))\n        }\n")
+                total += bytes.len()
+            }
+            let index = std.bytes.Bytes.new()
+            index.push_str("/// Generated from page/ by scripts/embed_page.blood; edit that instead.\nnamespace diet\n\n")
+            index.push_str("pub const PAGE_PATHS: [str; ${paths.len()}] = [\n    ${std.text.join(paths, ",\n    ")},\n]\n\n")
+            index.push_str("/// The content type and gzipped bytes of one of `PAGE_PATHS`.\n")
+            index.push_str("pub fn page_file(path: str) -> Option<(str, Vec<u8>)> {\n    match path {\n")
+            index.push_bytes(arms)
+            index.push_str("        _ => .None\n    }\n}\n")
+            std.sys.Fs.write(std.path.join(target, "index.blood"), std.bytes.Bytes.into_vec(move index))?
+            std.sys.Stdio.write_out("page: ${files.len()} files, ${total / 1024} KB gzipped, embedded in $target\n")?
+            0
+        } catch {
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("embed_page: $path: $kind"); 1 }
+        }
+    }
+}

@@ -1,0 +1,271 @@
+/// What a scan reports, and the rules that classify it. Pure: no disk, clock or process access.
+/// The browser reads these types as JSON; `public/report.ts` mirrors them.
+namespace diet
+
+pub const INACTIVE_COMMIT_AGE_DAYS: u64 = 30
+pub const RECENT_COMMIT_AGE_DAYS: u64 = 7
+pub const DAY_MS: u64 = 86_400_000
+
+/// Storage a tool can rebuild, so its folder may move to Trash.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum Generated { Dependencies, BuildOutput, Caches }
+
+priv const GENERATED_NAMES: [(str, Generated); 18] = [
+    ("node_modules", .Dependencies),
+    (".venv", .Dependencies),
+    ("venv", .Dependencies),
+    (".tox", .Dependencies),
+    ("vendor", .Dependencies),
+    ("target", .BuildOutput),
+    (".next", .BuildOutput),
+    ("dist", .BuildOutput),
+    ("build", .BuildOutput),
+    ("out", .BuildOutput),
+    ("coverage", .BuildOutput),
+    (".output", .BuildOutput),
+    (".turbo", .Caches),
+    (".cache", .Caches),
+    (".parcel-cache", .Caches),
+    (".vite", .Caches),
+    (".eslintcache", .Caches),
+    (".nx", .Caches),
+]
+
+/// What a directory with this name holds, or `.None` for source and anything else.
+pub fn generated_category(name: [u8]) -> Option<Generated> {
+    for i in 0..GENERATED_NAMES.len() {
+        let known: [u8] = GENERATED_NAMES[i].0
+        if known.eq(name) { return .Some(GENERATED_NAMES[i].1) }
+    }
+    .None
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CategorySizes {
+    pub dependencies: u64 = 0
+    pub build_output: u64 = 0
+    pub caches: u64 = 0
+    pub source_other: u64 = 0
+}
+
+/// Adds `bytes` to `category`, or to source when there is none.
+pub fn CategorySizes.add(mut s: CategorySizes, category: Option<Generated>, bytes: u64) {
+    match category {
+        .Some(.Dependencies) => s.dependencies += bytes
+        .Some(.BuildOutput) => s.build_output += bytes
+        .Some(.Caches) => s.caches += bytes
+        .None => s.source_other += bytes
+    }
+}
+
+pub fn CategorySizes.remove(mut s: CategorySizes, category: Generated, bytes: u64) {
+    match category {
+        .Dependencies => s.dependencies -= bytes
+        .BuildOutput => s.build_output -= bytes
+        .Caches => s.caches -= bytes
+    }
+}
+
+pub fn CategorySizes.merge(mut s: CategorySizes, more: CategorySizes) {
+    s.dependencies += more.dependencies
+    s.build_output += more.build_output
+    s.caches += more.caches
+    s.source_other += more.source_other
+}
+
+pub fn CategorySizes.generated(s: CategorySizes) -> u64 { s.dependencies + s.build_output + s.caches }
+pub fn CategorySizes.total(s: CategorySizes) -> u64 { s.generated() + s.source_other }
+
+@derive(Eq, Show, std.Json)
+pub struct ScanWarning { pub path: str, pub message: str }
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GeneratedDirectory {
+    pub path: str
+    pub name: str
+    pub category: Generated
+    pub logical_bytes: u64
+    pub allocated_bytes: u64
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "kebab-case")
+pub enum ActivityState { LikelyInactive, Review, Recent }
+
+/// Why a worktree got its state, so the page can explain it without re-deriving the rules.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "kebab-case")
+pub enum ActivityCause {
+    /// likely-inactive: clean, has generated files, and no commit for INACTIVE_COMMIT_AGE_DAYS
+    Idle
+    /// review: uncommitted changes
+    Dirty
+    /// review: the last commit time could not be read
+    NoCommitTime
+    /// review: older than a week but has no generated files
+    NothingToReclaim
+    /// review: older than a week but Git status could not be read
+    StatusUnknown
+    /// review: clean, older than a week, but not yet inactive
+    Aging
+    /// recent: committed to within RECENT_COMMIT_AGE_DAYS
+    Active
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Activity { pub state: ActivityState, pub cause: ActivityCause, pub reasons: Vec<str> }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum GitStatus { Clean, Dirty, Unknown }
+
+@derive(Eq, Show, std.Json)
+pub struct Repository { pub id: str, pub path: str }
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct WorktreeRecord {
+    pub repository_id: str
+    pub repository_path: str
+    pub branch: str
+    pub path: str
+    pub status: GitStatus
+    /// Milliseconds since the Unix epoch.
+    pub last_commit_at: Option<u64>
+    pub sizes: CategorySizes
+    pub allocated_sizes: CategorySizes
+    pub total_bytes: u64 = 0
+    pub allocated_bytes: u64 = 0
+    pub generated_bytes: u64 = 0
+    pub generated_allocated_bytes: u64 = 0
+    pub activity: Activity = Activity { state: .Review, cause: .NoCommitTime, reasons: [] }
+    pub generated_directories: Vec<GeneratedDirectory>
+    pub warnings: Vec<ScanWarning>
+}
+
+/// Recomputes the totals and the activity from the sizes, status and commit time.
+pub fn WorktreeRecord.summarize(mut r: WorktreeRecord, now_ms: u64) {
+    r.total_bytes = r.sizes.total()
+    r.allocated_bytes = r.allocated_sizes.total()
+    r.generated_bytes = r.sizes.generated()
+    r.generated_allocated_bytes = r.allocated_sizes.generated()
+    r.activity = activity_for(r.status, r.last_commit_at, r.generated_allocated_bytes, now_ms)
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ScanReport {
+    pub roots: Vec<str>
+    pub repositories: Vec<Repository>
+    pub worktrees: Vec<WorktreeRecord>
+    pub totals: CategorySizes
+    pub allocated_totals: CategorySizes
+    pub total_bytes: u64
+    pub allocated_bytes: u64
+    pub generated_bytes: u64
+    pub generated_allocated_bytes: u64
+    pub warnings: Vec<ScanWarning>
+    /// Milliseconds since the Unix epoch.
+    pub scanned_at: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Moved { pub from: str, pub to: str }
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct TrashResult { pub moved: Vec<Moved>, pub warnings: Vec<ScanWarning>, pub trash_path: str }
+
+priv fn format_byte_count(bytes: u64) -> str {
+    let (divisor, unit, decimals): (u64, str, u8) = if bytes < 1024 {
+        (1, "B", 0)
+    } else if bytes < 1024 * 1024 {
+        (1024, "KB", 1)
+    } else if bytes < 1024 * 1024 * 1024 {
+        (1024 * 1024, "MB", 1)
+    } else {
+        (1024 * 1024 * 1024, "GB", 2)
+    }
+    let out = ""
+    std.text.push_f64(mut out, bytes.to_f64() / divisor.to_f64(), decimals)
+    out.push(" $unit")
+    out
+}
+
+pub fn activity_for(status: GitStatus, last_commit_at: Option<u64>, generated_allocated: u64, now_ms: u64) -> Activity {
+    let age_ms: Option<u64> = last_commit_at.map { move at => now_ms.saturating_sub(at) }
+    let has_generated = generated_allocated > 0
+    let status_reason = match status {
+        .Clean => "Git status is clean"
+        .Dirty => "Git status has uncommitted changes"
+        .Unknown => "Git status is unavailable"
+    }
+    let age_reason = match age_ms {
+        .Some(age) => "Last commit was ${age / DAY_MS} days ago"
+        .None => "Last commit time is unavailable"
+    }
+    let (state, cause): (ActivityState, ActivityCause) = match (status, age_ms) {
+        (.Dirty, _) => (.Review, .Dirty)
+        (_, .None) => (.Review, .NoCommitTime)
+        (.Clean, .Some(age)) if has_generated && age >= INACTIVE_COMMIT_AGE_DAYS * DAY_MS => (.LikelyInactive, .Idle)
+        (_, .Some(age)) if age <= RECENT_COMMIT_AGE_DAYS * DAY_MS => (.Recent, .Active)
+        _ if !has_generated => (.Review, .NothingToReclaim)
+        (.Clean, _) => (.Review, .Aging)
+        _ => (.Review, .StatusUnknown)
+    }
+    Activity {
+        state, cause,
+        reasons: ["${format_byte_count(generated_allocated)} of generated files can be moved to Trash", status_reason, age_reason],
+    }
+}
+
+/// Orders worktrees by what they would give back, and totals them.
+pub fn build_report(
+    move roots: Vec<str>, move repositories: Vec<Repository>, move worktrees: Vec<WorktreeRecord>,
+    move scan_warnings: Vec<ScanWarning>, now_ms: u64,
+) -> ScanReport {
+    worktrees.sort_by { a, b =>
+        match b.generated_allocated_bytes.cmp(a.generated_allocated_bytes) {
+            .Equal => a.path.cmp(b.path)
+            order => order
+        }
+    }
+    let totals = CategorySizes {}
+    let allocated_totals = CategorySizes {}
+    let warnings = move scan_warnings
+    for record in worktrees {
+        totals.merge(record.sizes)
+        allocated_totals.merge(record.allocated_sizes)
+        warnings.append_cloned(record.warnings)
+    }
+    ScanReport {
+        roots, repositories, worktrees, totals, allocated_totals,
+        total_bytes: totals.total(),
+        allocated_bytes: allocated_totals.total(),
+        generated_bytes: totals.generated(),
+        generated_allocated_bytes: allocated_totals.generated(),
+        warnings,
+        scanned_at: now_ms,
+    }
+}
+
+/// The folders a move acts on: every generated folder the scan found or, when the user confirmed a
+/// list, only those also in the scan. So a folder that appeared after the confirmation is never moved
+/// unseen, and neither is a path the scan didn't produce.
+pub fn folders_to_move(worktree: WorktreeRecord, confirmed: Option<Vec<str>>) -> (Vec<GeneratedDirectory>, Vec<ScanWarning>) {
+    let .Some(wanted) = confirmed else { return (worktree.generated_directories.clone(), []) }
+    let folders = [folder.clone() for folder in worktree.generated_directories if wanted.contains(folder.path)]
+    let warnings = [
+        ScanWarning { path: path.clone(), message: "Skipped because it is no longer in the latest scan" }
+        for path in wanted if !worktree.generated_directories.any({ folder => folder.path == path })
+    ]
+    (folders, warnings)
+}
+
+/// Whether `path` is strictly below `parent`. Both are canonical absolute paths.
+pub fn is_inside(parent: str, path: str) -> bool {
+    path.len() > parent.len() && path.starts_with(parent) && (parent.ends_with("/") || path.byte(parent.len()) == '/')
+}

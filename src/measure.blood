@@ -1,0 +1,384 @@
+/// Measures every worktree in one parallel walk.
+///
+/// Work-stealing workers (`walk.StealWorker`) open directories relative to their parent. On macOS each
+/// listing already carries every file's size, blocks and link count (`getattrlistbulk(2)`), so files are
+/// only statted one by one where a volume can't answer that, and on Linux.
+///
+/// Every directory job carries an owner in its `ticket`: `0..roots.len()` is the source of that worktree,
+/// and each generated folder found gets the next number. Workers tally per owner and never share state;
+/// `measure_worktrees` merges their findings, so the result doesn't depend on how the walk was scheduled.
+namespace diet
+
+/// Directories read at once. Throughput peaks here; more workers only contend inside the filesystem, and
+/// Git needs cores too.
+priv const WORKERS: u64 = 8
+/// Bytes one directory read asks the kernel for.
+priv const LIST_CHUNK: u64 = 65536
+
+@derive(Copy)
+priv struct Tally { priv logical: u64 = 0, priv allocated: u64 = 0 }
+
+priv fn Tally.add(mut t: Tally, more: Tally) {
+    t.logical += more.logical
+    t.allocated += more.allocated
+}
+
+/// A generated folder: everything below it belongs to its owner number.
+priv struct Folder { priv owner: u32, priv worktree: u32, priv path: str, priv name: str, priv category: Generated }
+
+@derive(Copy, Eq, Hash)
+priv struct FileId { priv dev: u64, priv ino: u64 }
+
+/// One name of a file with several hardlinks.
+priv struct Link { priv path: str, priv owner: u32, priv tally: Tally }
+
+/// What one worker found.
+priv struct Findings {
+    priv tallies: Map<u32, Tally>
+    priv folders: Vec<Folder>
+    /// Hardlinked files (pnpm stores, shared caches) count once per scan, for the first path in byte
+    /// order that links to them.
+    priv links: Map<FileId, Link>
+    /// Generated folders holding a Git repository or worktree, with the first directory that has one.
+    priv repositories: Map<u32, str>
+    priv warnings: Vec<(u32, ScanWarning)>
+}
+
+priv fn Findings.new() -> Findings {
+    Findings { tallies: Map.new(), folders: [], links: Map.new(), repositories: Map.new(), warnings: [] }
+}
+
+priv fn Findings.warn(mut f: Findings, owner: u32, move path: str, move message: str) {
+    f.warnings.push((owner, ScanWarning { path, message }))
+}
+
+priv fn Findings.add_bytes(mut f: Findings, owner: u32, tally: Tally) {
+    let _ = f.tallies.update_or_insert(owner, { => tally }, { mut total => total.add(tally) })
+}
+
+priv fn Findings.add_link(mut f: Findings, id: FileId, move link: Link) {
+    if f.links.get_view(id) is .Some(first) && first.path <= link.path { return }
+    f.links.insert(id, move link)
+}
+
+priv fn Findings.add_repository(mut f: Findings, owner: u32, move directory: str) {
+    if f.repositories.get_view(owner) is .Some(first) && first <= directory { return }
+    f.repositories.insert(owner, move directory)
+}
+
+priv fn Findings.merge(mut f: Findings, move more: Findings) {
+    let Findings { tallies, folders, links, repositories, warnings } = move more
+    tallies.for_each { owner, tally => f.add_bytes(owner, tally) }
+    f.folders.append_move(move folders)
+    for (id, link) in move links.into_entries() { f.add_link(id, move link) }
+    for (owner, directory) in move repositories.into_entries() { f.add_repository(owner, move directory) }
+    f.warnings.append_move(move warnings)
+}
+
+/// One directory entry; its name is `buffer[name_at..name_at + name_len]`.
+@derive(Copy)
+priv struct Entry {
+    priv name_at: u64
+    priv name_len: u64
+    priv kind: std.sys.FileKind
+    priv id: FileId = FileId { dev: 0, ino: 0 }
+    priv links: u64 = 1
+    priv tally: Tally = Tally {}
+    /// The errno when the entry could not be read, else `0`.
+    priv error: i32 = 0
+}
+
+/// Lists a directory in chunks: in bulk where the volume supports it, else name by name.
+priv struct Lister { priv started: bool = false, priv bulk: bool, priv cursor: std.os.DirCursor }
+
+priv fn Lister.new() -> Lister { Lister { bulk: std.os.target() is .MacOs, cursor: std.os.DirCursor.new() } }
+
+/// Fills `entries` from the next chunk; `false` at the end of the directory.
+priv fn Lister.next(
+    mut l: Lister, dir: std.os.DirFd, mut buffer: std.bytes.Bytes, mut entries: Vec<Entry>,
+) -> bool needs { std.os.Libc, walk.DarwinBulkSys } fails { std.os.Errno } {
+    entries.clear()
+    if l.bulk {
+        let count: i32 = if l.started {
+            walk.bulk_read_dir_chunk(dir, .Identity, mut buffer, LIST_CHUNK)?
+        } else {
+            match walk.bulk_try_first_chunk(dir, .Identity, mut buffer, LIST_CHUNK)? {
+                .Count(n) => n
+                .Unsupported => { l.bulk = false; 0 }
+            }
+        }
+        l.started = true
+        if l.bulk {
+            decode_bulk(dir, buffer, count, mut entries)?
+            return count > 0
+        }
+    }
+    if !l.cursor.read_chunk(dir, mut buffer, LIST_CHUNK)? { return false }
+    while l.cursor.next_in_chunk(buffer)? is .Some(d) {
+        entries.push(match d.dtype {
+            4 => Entry { name_at: d.name_off, name_len: d.name_len, kind: .Dir }
+            10 => Entry { name_at: d.name_off, name_len: d.name_len, kind: .Symlink }
+            _ => stat_entry(dir, buffer, d.name_off, d.name_len)
+        })
+    }
+    true
+}
+
+priv fn decode_bulk(
+    dir: std.os.DirFd, buffer: std.bytes.Bytes, count: i32, mut entries: Vec<Entry>,
+) needs { std.os.Libc } fails { std.os.Errno } {
+    let at: u64 = 0
+    for _ in 0..count {
+        match walk.bulk_decode_rec(buffer.view_of(), at, 0) {
+            .Truncated => fail std.os.Errno { code: std.os.EINVAL }
+            .Malformed { .. } => fail std.os.Errno { code: std.os.EINVAL }
+            .DotSkip { rec_end } => at = rec_end
+            .Entry { rec_end, noff, raw_len, entry_err, has_objtype, objtype, has_fileid, ret_file, dev, ino, nlink, dsize, asize, .. } => {
+                at = rec_end
+                let kind = walk.darwin_objtype_kind(objtype)
+                let complete = entry_err == 0 && has_objtype
+                    && (kind != .File || (has_fileid && (ret_file & walk.DARWIN_FILE_ATTRS_REQUIRED) == walk.DARWIN_FILE_ATTRS_REQUIRED))
+                entries.push(if complete {
+                    Entry {
+                        name_at: noff, name_len: raw_len, kind, id: FileId { dev, ino }, links: nlink.to_u64(),
+                        tally: Tally { logical: asize, allocated: dsize },
+                    }
+                } else {
+                    stat_entry(dir, buffer, noff, raw_len)
+                })
+            }
+        }
+    }
+}
+
+priv fn stat_entry(dir: std.os.DirFd, buffer: std.bytes.Bytes, name_at: u64, name_len: u64) -> Entry needs { std.os.Libc } {
+    let st = std.sys.zero_stat()
+    try {
+        dir.fstatat_in(buffer, name_at, name_len, mut st, std.os.AT_SYMLINK_NOFOLLOW)?
+        let kind: std.sys.FileKind = match std.sys.stat_mode(st) & 0xF000 {
+            0x8000 => .File
+            0x4000 => .Dir
+            0xA000 => .Symlink
+            _ => .Other
+        }
+        Entry {
+            name_at, name_len, kind,
+            id: FileId { dev: std.sys.stat_dev(st), ino: std.sys.stat_ino(st) },
+            links: std.sys.stat_nlink(st),
+            tally: Tally { logical: std.sys.stat_size(st).to_u64(), allocated: std.sys.stat_blocks(st).to_u64() * 512 },
+        }
+    } catch {
+        std.os.Errno { code } => Entry { name_at, name_len, kind: .Other, error: code }
+    }
+}
+
+/// Opens a job's directory without following links: relative to its parent when that is still open.
+priv fn open_job(
+    move active: walk.ActiveDirJob, pins: std.os.DirPinPool,
+) -> (walk.DirJob, Result<std.os.DirFd, i32>) needs { std.os.Libc } {
+    let walk.ActiveDirJob { job, parent_dir } = move active
+    let leaf_at = job.leaf_off.to_u64()
+    let leaf_len = job.leaf_len()
+    match move parent_dir {
+        .Some(parent) => {
+            defer std.os.DirFd.close_quiet(move parent)
+            let opened = try parent.open_dir_at_nofollow_in(job.path_cstr, leaf_at, leaf_len)
+            return (job, opened_or_code(move opened))
+        }
+        .None => ()
+    }
+    if job.parent_pin is .Some(pin) {
+        job.parent_pin = .None
+        let opened = try pins.open_dir_at_nofollow_in(pin, job.path_cstr, leaf_at, leaf_len)
+        pins.release(pin)
+        return (job, opened_or_code(move opened))
+    }
+    let opened = try std.os.DirFd.open_path_bytes(job.path_cstr.view_range(0, job.full_len()), false)
+    (job, opened_or_code(move opened))
+}
+
+priv fn opened_or_code(move opened: Result<std.os.DirFd, std.os.Errno>) -> Result<std.os.DirFd, i32> {
+    match move opened {
+        .Ok(dir) => .Ok(move dir)
+        .Err(e) => .Err(e.code)
+    }
+}
+
+priv fn errno_text(code: i32) -> str { (std.os.Errno { code }).message() }
+
+priv fn job_path(job: walk.DirJob) -> str { std.text.from_utf8_lossy(job.path_cstr.view_range(0, job.full_len())) }
+
+/// The worktrees being measured. A walk never enters another worktree's root, so each directory is
+/// measured once and a nested worktree is never counted twice.
+priv struct Roots { priv paths: Vec<str>, priv set: Set<str> }
+
+/// Tallies one open directory and queues its subdirectories in `children`.
+priv fn measure_directory(
+    roots: Roots, sh: (std.sync.Channel<walk.DirJob>, std.sync.Atomic<u64>, std.sync.Atomic<u32>, std.sync.Atomic<u32>, walk.StealConfig),
+    job: walk.DirJob, dir: std.os.DirFd, mut buffer: std.bytes.Bytes, mut entries: Vec<Entry>,
+    mut children: Vec<walk.DirJob>, mut found: Findings,
+) needs { std.os.Libc, walk.DarwinBulkSys } {
+    let owner = job.ticket
+    let in_source = owner.to_u64() < roots.paths.len()
+    let sum = Tally {}
+    let lister = Lister.new()
+    try {
+        while lister.next(dir, mut buffer, mut entries)? {
+            for entry in entries {
+                let name: [u8] = buffer.view_range(entry.name_at, entry.name_at + entry.name_len)
+                if name.eq(b".git") {
+                    // A repository or linked worktree lives here. Moving a generated folder around it would
+                    // carry that repository, and its uncommitted work, into Trash.
+                    if !in_source { found.add_repository(owner, job_path(job)) }
+                    continue
+                }
+                if entry.error != 0 {
+                    found.warn(owner, entry_path(job, name), "Could not measure file: ${errno_text(entry.error)}")
+                    continue
+                }
+                match entry.kind {
+                    .File => if entry.links > 1 {
+                        found.add_link(entry.id, Link { path: entry_path(job, name), owner, tally: entry.tally })
+                    } else {
+                        sum.add(entry.tally)
+                    }
+                    .Dir => {
+                        let child = walk.DirJob.child(job, owner, 0, name, 0, 0, false)
+                        let child_path: [u8] = child.path_cstr.view_range(0, child.full_len())
+                        if roots.set.contains_bytes(child_path) { continue }
+                        if in_source && generated_category(name) is .Some(category) {
+                            let path = std.text.from_utf8_lossy(child_path)
+                            match roots.paths.find_index({ root => is_inside(path, root) }) {
+                                // Moving this folder would carry another worktree into Trash.
+                                .Some(i) => found.warn(owner, move path, "Not treated as generated because it contains the worktree ${roots.paths[i]}")
+                                // Only the outermost generated folder is listed; everything below belongs to it.
+                                .None => {
+                                    child.ticket = walk.StealShared.alloc_tickets(sh, 1)
+                                    found.folders.push(Folder {
+                                        owner: child.ticket, worktree: owner, path: move path, name: std.text.from_utf8_lossy(name), category,
+                                    })
+                                }
+                            }
+                        }
+                        children.push(move child)
+                    }
+                    // Links inside generated folders are routine (node_modules/.bin); only note ones in source.
+                    .Symlink => if in_source { found.warn(owner, entry_path(job, name), "Skipped symbolic link") }
+                    .Other => ()
+                }
+            }
+        }
+    } catch {
+        std.os.Errno { code } => found.warn(owner, job_path(job), "Could not read directory: ${errno_text(code)}")
+    }
+    found.add_bytes(owner, sum)
+}
+
+priv fn entry_path(job: walk.DirJob, name: [u8]) -> str { std.path.join(job_path(job), std.text.from_utf8_lossy(name)) }
+
+priv fn measure_worker(
+    roots: Roots, pin_budget: u32,
+    sh: (std.sync.Channel<walk.DirJob>, std.sync.Atomic<u64>, std.sync.Atomic<u32>, std.sync.Atomic<u32>, walk.StealConfig),
+) -> Findings needs { std.os.Libc, walk.DarwinBulkSys } {
+    let found = Findings.new()
+    let worker = walk.StealWorker.new(pin_budget)
+    let buffer = std.bytes.Bytes.new()
+    let entries: Vec<Entry> = []
+    let children: Vec<walk.DirJob> = []
+    let last: Option<walk.ActiveDirJob> = loop (current: Option<walk.ActiveDirJob> = .None) {
+        match move worker.next_job(sh, move current, { => () }) {
+            .None => break .None
+            .Some(active) => {
+                let (job, opened) = open_job(move active, worker.pins)
+                match move opened {
+                    .Err(code) => {
+                        found.warn(job.ticket, job_path(job), "Could not read directory: ${errno_text(code)}")
+                        if walk.StealWorker.finish_failed_dir(sh) { break .None }
+                        continue(.None)
+                    }
+                    .Ok(dir) => {
+                        measure_directory(roots, sh, job, dir, mut buffer, mut entries, mut children, mut found)
+                        let (done, next) = worker.dispatch_children(sh, job.depth, move dir, mut children)
+                        if done { break move next }
+                        continue(move next)
+                    }
+                }
+            }
+        }
+    }
+    let _ = worker.close(move last)
+    found
+}
+
+/// What one worktree holds on disk.
+pub struct Measurement {
+    pub logical: CategorySizes = CategorySizes {}
+    pub allocated: CategorySizes = CategorySizes {}
+    pub generated_directories: Vec<GeneratedDirectory> = []
+    pub warnings: Vec<ScanWarning> = []
+}
+
+/// Measures the worktrees at `paths` (canonical and distinct), in the same order.
+pub fn measure_worktrees(paths: Vec<str>) -> Vec<Measurement> needs { std.tasks.Tasks, std.os.Libc, walk.DarwinBulkSys } {
+    if paths.is_empty() { return [] }
+    let set: Set<str> = Set.new()
+    let seeds: Vec<walk.DirJob> = []
+    for i in 0..paths.len() {
+        let _ = set.insert(paths[i].clone())
+        let job = walk.DirJob.root(paths[i], 0, 0, false)
+        job.ticket = i.to_u32()
+        seeds.push(move job)
+    }
+    let roots = Roots { paths: paths.clone(), set }
+    let plan = walk.compute_fd_plan(WORKERS)
+    let sh = walk.StealShared.new(mut seeds, paths.len().to_u32(), plan.workers, 0)
+    let each = std.tasks.run_workers<Findings>(plan.workers) { _ => measure_worker(roots, plan.pin_budget, sh) }
+    let _ = walk.StealShared.finish(move sh)
+    let found = Findings.new()
+    for one in move each { found.merge(move one) }
+    settle(paths.len(), move found)
+}
+
+/// Adds every owner's bytes to its worktree, once the whole walk is known.
+priv fn settle(count: u64, move found: Findings) -> Vec<Measurement> {
+    let Findings { tallies, folders, links, repositories, warnings } = move found
+    for link in links.values_view() {
+        let _ = tallies.update_or_insert(link.owner, { => link.tally }, { mut total => total.add(link.tally) })
+    }
+    let out = Vec.with_capacity<Measurement>(count)
+    for i in 0..count {
+        let source = tallies.lookup(i.to_u32()) ?? Tally {}
+        out.push(Measurement {
+            logical: CategorySizes { source_other: source.logical },
+            allocated: CategorySizes { source_other: source.allocated },
+        })
+    }
+    folders.sort_by { a, b => a.path.cmp(b.path) }
+    // A warning found inside a generated folder belongs to the worktree around it.
+    let worktree_of: Map<u32, u32> = Map.new()
+    for folder in folders { worktree_of.insert(folder.owner, folder.worktree) }
+    warnings.sort_by { a, b => a.1.path.cmp(b.1.path) }
+    for (owner, warning) in move warnings {
+        out[(worktree_of.lookup(owner) ?? owner).to_u64()].warnings.push(move warning)
+    }
+    for folder in move folders {
+        let at = folder.worktree.to_u64()
+        let tally = tallies.lookup(folder.owner) ?? Tally {}
+        // A folder around a repository is never offered, so its bytes count as source.
+        let blocked = repositories.get_view(folder.owner)
+        let category: Option<Generated> = if blocked is .Some(_) { .None } else { .Some(folder.category) }
+        out[at].logical.add(category, tally.logical)
+        out[at].allocated.add(category, tally.allocated)
+        match blocked {
+            .Some(repository) => out[at].warnings.push(ScanWarning {
+                path: folder.path.clone(),
+                message: "Not treated as generated because it contains a Git repository or worktree at $repository",
+            })
+            .None => out[at].generated_directories.push(GeneratedDirectory {
+                path: folder.path.clone(), name: folder.name.clone(), category: folder.category,
+                logical_bytes: tally.logical, allocated_bytes: tally.allocated,
+            })
+        }
+    }
+    out
+}

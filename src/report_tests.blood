@@ -1,0 +1,97 @@
+namespace diet
+
+priv const TEST_NOW: u64 = 1_790_812_800_000
+
+@derive(Copy)
+priv struct ActivityCase { priv status: GitStatus, priv days: Option<u64>, priv generated: u64, priv state: ActivityState, priv cause: ActivityCause }
+
+test "classifies every activity cause" {
+    let cases: Vec<ActivityCase> = [
+        ActivityCase { status: .Clean, days: .Some(45), generated: 100, state: .LikelyInactive, cause: .Idle },
+        ActivityCase { status: .Clean, days: .Some(30), generated: 1, state: .LikelyInactive, cause: .Idle },
+        ActivityCase { status: .Dirty, days: .Some(45), generated: 100, state: .Review, cause: .Dirty },
+        ActivityCase { status: .Dirty, days: .None, generated: 100, state: .Review, cause: .Dirty },
+        ActivityCase { status: .Clean, days: .None, generated: 100, state: .Review, cause: .NoCommitTime },
+        ActivityCase { status: .Clean, days: .Some(45), generated: 0, state: .Review, cause: .NothingToReclaim },
+        ActivityCase { status: .Unknown, days: .Some(45), generated: 0, state: .Review, cause: .NothingToReclaim },
+        ActivityCase { status: .Unknown, days: .Some(45), generated: 100, state: .Review, cause: .StatusUnknown },
+        ActivityCase { status: .Clean, days: .Some(12), generated: 100, state: .Review, cause: .Aging },
+        ActivityCase { status: .Clean, days: .Some(29), generated: 100, state: .Review, cause: .Aging },
+        ActivityCase { status: .Clean, days: .Some(7), generated: 100, state: .Recent, cause: .Active },
+        ActivityCase { status: .Clean, days: .Some(2), generated: 0, state: .Recent, cause: .Active },
+        ActivityCase { status: .Unknown, days: .Some(2), generated: 100, state: .Recent, cause: .Active },
+    ]
+    for c in cases {
+        let at: Option<u64> = match c.days { .Some(days) => .Some(TEST_NOW - days * DAY_MS), .None => .None }
+        let activity = activity_for(c.status, at, c.generated, TEST_NOW)
+        assert activity.state == c.state && activity.cause == c.cause
+    }
+}
+
+test "a commit dated in the future counts as today" {
+    let activity = activity_for(.Clean, .Some(TEST_NOW + DAY_MS), 100, TEST_NOW)
+    assert activity.cause == .Active && activity.reasons[2] == "Last commit was 0 days ago"
+}
+
+test "explains itself with sizes, Git status and age" {
+    let activity = activity_for(.Clean, .Some(TEST_NOW - 45 * DAY_MS), 1536, TEST_NOW)
+    assert activity.reasons == [
+        "1.5 KB of generated files can be moved to Trash", "Git status is clean", "Last commit was 45 days ago",
+    ]
+    assert format_byte_count(1023) == "1023 B" && format_byte_count(5_347_737_600) == "4.98 GB"
+}
+
+test "recognises generated folders by exact name" {
+    assert generated_category("node_modules") == .Some(.Dependencies)
+    assert generated_category(".next") == .Some(.BuildOutput)
+    assert generated_category(".nx") == .Some(.Caches)
+    for name in ["constructor", "node_modules2", "Dist", "", "src"] { assert generated_category(name) is .None }
+}
+
+test "is_inside compares whole path components" {
+    assert is_inside("/work/app", "/work/app/dist") && is_inside("/", "/work")
+    assert !is_inside("/work/app", "/work/app") && !is_inside("/work/app", "/work/app-two/dist")
+    assert !is_inside("/work/app/dist", "/work/app")
+}
+
+test "the demo covers every recommendation and adds up" {
+    let report = demo_report(TEST_NOW)
+    assert report.worktrees.len() == 11 && report.repositories.len() == 4
+    let sum: u64 = 0
+    for record in report.worktrees {
+        let folders: u64 = 0
+        for folder in record.generated_directories { folders += folder.allocated_bytes }
+        assert folders == record.generated_allocated_bytes
+        sum += folders
+    }
+    assert sum == report.generated_allocated_bytes
+    for state in [ActivityState.LikelyInactive, .Review, .Recent] {
+        assert report.worktrees.any({ record => record.activity.state == state })
+    }
+}
+
+test "a simulated move frees exactly the confirmed folders" {
+    let report = demo_report(TEST_NOW)
+    let target = report.worktrees.find({ record => record.generated_directories.len() > 1 }) ?? fail NotFound {}
+    let kept = target.generated_directories[0]
+    let confirmed = [folder.path.clone() for folder in target.generated_directories if folder.path != kept.path]
+    confirmed.push("/not/scanned")
+    let (result, next) = simulate_move(report, target.path, .Some(confirmed), TEST_NOW)?
+    assert result.moved.len() == target.generated_directories.len() - 1
+    assert [warning.path.clone() for warning in result.warnings] == ["/not/scanned"]
+    let after = record_at(next, target.path)?
+    assert after.generated_directories.len() == 1 && after.generated_directories[0].path == kept.path
+    assert after.generated_allocated_bytes == kept.allocated_bytes
+    assert next.worktrees.len() == report.worktrees.len()
+    let (all, emptied) = simulate_move(report, target.path, .None, TEST_NOW)?
+    assert all.moved.len() == target.generated_directories.len()
+    assert record_at(emptied, target.path)?.generated_directories.is_empty()
+}
+
+test "reads the command line" {
+    assert parse_command(["/work", "../other"]) == .Serve { paths: ["/work", "../other"], demo: false, open: true }
+    assert parse_command(["--demo", "--no-open"]) == .Serve { paths: [], demo: true, open: false }
+    assert parse_command(["/work", "-h", "--what"]) == .Help
+    assert parse_command([]) == .Invalid([])
+    assert parse_command(["/work", "--what"]) == .Invalid(["--what"])
+}

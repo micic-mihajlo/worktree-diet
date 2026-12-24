@@ -1,0 +1,243 @@
+/// The local HTTP server: the page, and an API that scans and moves folders.
+///
+/// The API runs on a lane with one worker, so scans and moves happen strictly one at a time and a report
+/// never shows folders half-moved, while the page keeps loading during a long scan.
+namespace diet
+
+pub const MUTATION_TOKEN_HEADER: str = "x-worktree-diet-token"
+
+/// A move names every folder it confirms, so allow for worktrees with thousands of them.
+priv const MAX_BODY_BYTES: u64 = 16 * 1024 * 1024
+priv const MAX_RESPONSE_BYTES: u64 = 256 * 1024 * 1024
+
+priv const REPORT_ROUTE: u32 = 0
+priv const MOVE_ROUTE: u32 = 1
+/// Each of the page's files has its own route, from here on in `PAGE_PATHS` order.
+priv const FIRST_PAGE_ROUTE: u32 = 2
+
+/// GET /api/report
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ReportResponse { pub report: ScanReport, pub mutation_token: str }
+
+/// POST /api/move-to-trash
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct MoveResponse { pub report: ScanReport, pub mutation_token: str, pub result: TrashResult }
+
+/// Any API response that isn't 200.
+@derive(std.Json)
+pub struct ErrorResponse { pub message: str }
+
+/// A request the API turns down, with the message the page shows.
+pub struct Refused { pub status: u16, pub message: str }
+
+/// Where reports come from and how moves happen: the real disk, or the in-memory demo.
+pub shareable service Workspace {
+    /// The latest report. `arrived_ns` is when the request came in (monotonic): one that waited for a scan
+    /// to finish shares that scan instead of starting another.
+    fn report(arrived_ns: u64) -> ScanReport
+    /// Moves a worktree's generated folders, or only the `confirmed` ones, and reports afresh.
+    fn move_to_trash(worktree_path: str, confirmed: Option<Vec<str>>) -> (TrashResult, ScanReport) fails { Refused }
+}
+
+priv struct Latest { priv report: ScanReport, priv finished_ns: u64 }
+
+/// Whether a request that arrived at `arrived_ns` waited for the scan that finished at `finished_ns`.
+/// The server stamps arrivals in whole milliseconds, rounded down, so a tie may have come after the scan
+/// and must not reuse it.
+priv fn waited_for(finished_ns: u64, arrived_ns: u64) -> bool { arrived_ns / 1_000_000 < finished_ns / 1_000_000 }
+
+priv fn refused_move(e: MoveFailed) -> Refused { Refused { status: 422, message: e.message.clone() } }
+
+pub layer Workspace.Disk(move paths: Vec<str>, move trash_root: str): Workspace
+    needs { std.sys.Fs, RealPathSys, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.os.Libc, walk.DarwinBulkSys }
+{
+    let latest: std.sync.Shared<std.sync.Mutex<Option<Latest>>> = std.sync.Shared.new_mutex<Option<Latest>>(.None)
+
+    fn report(arrived_ns: u64) -> ScanReport {
+        let shared: Option<ScanReport> = std.sync.Shared.with_mutex(latest, { last => match last {
+            .Some(l) if waited_for(l.finished_ns, arrived_ns) => .Some(l.report.clone())
+            _ => .None
+        } })
+        shared ?? rescan(paths, latest)
+    }
+
+    fn move_to_trash(worktree_path: str, confirmed: Option<Vec<str>>) -> (TrashResult, ScanReport) fails { Refused } {
+        // Folders come only from this server's own latest scan, never from the request.
+        let scanned: Option<ScanReport> = std.sync.Shared.with_mutex(latest, { last => match last {
+            .Some(l) => .Some(l.report.clone())
+            .None => .None
+        } })
+        let .Some(report) = scanned else {
+            fail Refused { status: 400, message: "Scan before moving generated folders to Trash." }
+        }
+        let result = move_generated_directories(report, worktree_path, confirmed, trash_root) catch { e => fail refused_move(e) }
+        (result, rescan(paths, latest))
+    }
+}
+
+priv fn rescan(paths: Vec<str>, latest: std.sync.Shared<std.sync.Mutex<Option<Latest>>>) -> ScanReport
+    needs { std.sys.Fs, RealPathSys, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.os.Libc, walk.DarwinBulkSys }
+{
+    let report = scan_workspace(paths)
+    let done = Latest { report: report.clone(), finished_ns: std.sys.Clock.now() }
+    std.sync.Shared.with_mutex(latest, { mut last => last = .Some(done.clone()) })
+    report
+}
+
+priv fn demo_state() -> std.sync.Shared<std.sync.Mutex<ScanReport>> needs { std.sys.Clock } {
+    std.sync.Shared.new_mutex<ScanReport>(demo_report(wall_ms()))
+}
+
+pub layer Workspace.Demo: Workspace needs { std.sys.Clock } {
+    let latest: std.sync.Shared<std.sync.Mutex<ScanReport>> = demo_state()
+
+    fn report(_arrived_ns: u64) -> ScanReport {
+        let report = std.sync.Shared.with_mutex(latest, { last => last.clone() })
+        report.scanned_at = wall_ms()
+        report
+    }
+
+    fn move_to_trash(worktree_path: str, confirmed: Option<Vec<str>>) -> (TrashResult, ScanReport) fails { Refused } {
+        let now_ms = wall_ms()
+        let outcome: Result<(TrashResult, ScanReport), Refused> = std.sync.Shared.with_mutex(latest, { mut last =>
+            match try simulate_move(last, worktree_path, confirmed, now_ms) {
+                .Ok(simulated) => {
+                    last = simulated.1.clone()
+                    .Ok(simulated.clone())
+                }
+                .Err(e) => .Err(refused_move(e))
+            }
+        })
+        outcome?
+    }
+}
+
+/// Reads a move request: the worktree, and the folders the user confirmed. Leaving `directories` out moves
+/// every generated folder, so any other value that isn't a list of paths is refused, `null` included.
+priv fn parse_move(body: [u8]) -> (str, Option<Vec<str>>) fails { Refused } {
+    let value = std.json.Value.parse_bytes(body) catch { _ => fail Refused { status: 400, message: "Request body must be JSON." } }
+    let path: Option<str> = match value.get_view("worktreePath") {
+        .Some(p) => p.as_str()
+        .None => .None
+    }
+    let .Some(worktree_path) = path else { fail Refused { status: 400, message: "Provide the selected worktree path." } }
+    let .Some(list) = value.get_view("directories") else { return (worktree_path, .None) }
+    let bad_list = "`directories` must be a list of paths."
+    if !list.is_array() { fail Refused { status: 400, message: bad_list } }
+    let directories: Vec<str> = []
+    for i in 0..list.len() {
+        let directory: Option<str> = match list.at_view(i) {
+            .Some(item) => item.as_str()
+            .None => .None
+        }
+        directories.push(directory ?? fail Refused { status: 400, message: bad_list })
+    }
+    (worktree_path, .Some(directories))
+}
+
+/// How this process is reached: its port, and the random token a move must carry.
+@derive(Eq)
+pub struct Access { pub port: u16, pub token: str }
+
+priv fn answer_api(access: Access, meta: http.RequestMeta, req: http.Request) -> http.Response needs { Workspace } {
+    try {
+        // The page is public code, but the API reads your file paths and moves folders. Requiring our own
+        // Host stops a DNS-rebinding site from reaching it as if it were same-origin.
+        let host = req.header("host") ?? ""
+        if host != "127.0.0.1:${access.port}" && host != "localhost:${access.port}" {
+            fail Refused { status: 403, message: "Unexpected host." }
+        }
+        if req.route_id == REPORT_ROUTE {
+            let report = Workspace.report(meta.start_ns)
+            return http.Response.json(200, ReportResponse { report, mutation_token: access.token.clone() })
+        }
+        if !std.crypto.ct_eq(req.header(MUTATION_TOKEN_HEADER) ?? "", access.token) {
+            fail Refused { status: 403, message: "A valid scan token is required to move generated folders." }
+        }
+        let (worktree_path, confirmed) = parse_move(req.body_bytes())?
+        let (result, report) = Workspace.move_to_trash(worktree_path, confirmed)?
+        http.Response.json(200, MoveResponse { report, mutation_token: access.token.clone(), result })
+    } catch {
+        Refused { status, message } => http.Response.json(status, ErrorResponse { message: message.clone() })
+    }
+}
+
+/// A file of the page. They are embedded gzipped, and every browser that can run the page accepts that.
+priv fn page_response(path: str) -> http.Response {
+    match page_file(path) {
+        .Some((content_type, bytes)) => http.Response.bytes(200, bytes.clone())
+            .with_content_type(content_type)
+            .with_header("Content-Encoding", "gzip")
+        .None => http.Response.text(404, "Not found")
+    }
+}
+
+/// Answers the page on the server's own thread. API routes come here only when no worker lane runs.
+pub layer Pages(move access: Access): http.Exchange needs { Workspace } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let id = FIRST_PAGE_ROUTE
+        for path in PAGE_PATHS {
+            b.add_with_plan(.Get, path, id, .Discard)?
+            id += 1
+        }
+        b.add_with_plan(.Get, "/api/report", REPORT_ROUTE, .Worker {})?
+        b.add_with_plan(.Post, "/api/move-to-trash", MOVE_ROUTE, .Worker { max_bytes: .Some(MAX_BODY_BYTES) })?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(response) { return .Reply(response) }
+        .Reply(if req.route_id >= FIRST_PAGE_ROUTE {
+            page_response(PAGE_PATHS[(req.route_id - FIRST_PAGE_ROUTE).to_u64()])
+        } else {
+            answer_api(access, meta, req)
+        })
+    }
+}
+
+pub layer Api(move access: Access): http.WorkerHandler needs { Workspace } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(answer_api(access, meta, req))
+    }
+}
+
+/// The server could not start, or stopped.
+pub struct ServeFailed { pub message: str }
+
+/// Serves on a free loopback port until the process ends. `started` gets the address once it accepts
+/// connections.
+pub fn serve(started: str -> ())
+    needs { Workspace, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { ServeFailed }
+{
+    let id = std.Uuid.v4() catch { e => fail ServeFailed { message: "$e" } }
+    let token = "$id"
+    let lane = http.WorkerConfig { workers: 1, max_response_bytes: MAX_RESPONSE_BYTES }
+    let pool = http.WorkerPool.new(lane) catch { e => fail ServeFailed { message: "$e" } }
+    defer pool.release()
+    let config = http.ServerConfig { config: http.Config { max_body: MAX_BODY_BYTES } }
+    let (server, handle) = http.BoundServer.bind(move config) catch { e => fail ServeFailed { message: "$e" } }
+    defer handle.release()
+    let access = Access { port: server.port(), token }
+    started("http://127.0.0.1:${access.port}")
+    scope {
+        let worker = fork {
+            provide { http.SseHub.None, Api(access.clone()) } { pool.run() }
+        }
+        let stopped: Option<str> = provide {
+            http.SseHub.None, http.WorkerLane.FromPool(pool), http.PipeLane.None, http.Ticker.None, Pages(access.clone())
+        } {
+            try {
+                server.run()?
+                .None
+            } catch {
+                std.sys.IoError { path, kind } => .Some("$path: $kind")
+                conflict => .Some("$conflict")
+            }
+        }
+        pool.close()
+        std.tasks.Task.join_ok(move worker)
+        if stopped is .Some(message) { fail ServeFailed { message: message.clone() } }
+    }
+}

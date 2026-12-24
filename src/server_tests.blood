@@ -1,0 +1,143 @@
+namespace diet
+
+priv const TEST_HOST: str = "127.0.0.1:4100"
+
+priv fn test_access() -> Access { Access { port: 4100, token: "t0" } }
+
+priv fn get_report() -> http.TestReq { http.TestReq.get("/api/report").host(TEST_HOST) }
+
+priv fn post_move(token: str, body: str) -> http.TestReq {
+    http.TestReq.post("/api/move-to-trash").host(TEST_HOST).header(MUTATION_TOKEN_HEADER, token).body_json(body)
+}
+
+test "serves every file of the page, compressed" {
+    provide { std.sys.Clock.Live, Workspace.Demo, Pages(test_access()) } {
+        let server = http.TestServer.new()?
+        for path in PAGE_PATHS {
+            let file = server.get(path)
+            assert file.status == 200
+            assert file.header("content-encoding") is .Some("gzip")
+        }
+        assert server.get("/").content_type() is .Some("text/html; charset=utf-8")
+        // Browsers only compile WebAssembly as it streams in when it is labelled as such.
+        assert server.get("/app_bg.wasm").content_type() is .Some("application/wasm")
+        assert server.get("/missing").status == 404
+    }
+}
+
+test "refuses API requests addressed to another host, to block DNS rebinding" {
+    provide { std.sys.Clock.Live, Workspace.Demo, Pages(test_access()) } {
+        let server = http.TestServer.new()?
+        assert server.call(get_report()).status == 200
+        assert server.call(http.TestReq.get("/api/report").host("localhost:4100")).status == 200
+        for host in ["attacker.example:4100", "127.0.0.1:4101", "127.0.0.1", "localhost"] {
+            let rebound = server.call(http.TestReq.get("/api/report").host(host))
+            assert rebound.status == 403
+            assert !rebound.body_text()?.contains("mutationToken")
+        }
+    }
+}
+
+test "writes the report with the names the page reads" {
+    provide { std.sys.Clock.Live, Workspace.Demo, Pages(test_access()) } {
+        let body = std.json.Value.parse(http.TestServer.new()?.call(get_report()).body_text()?)?
+        assert (body.get("mutationToken")?.as_str() ?? "") == "t0"
+        let report = body.get("report")?
+        assert report.get("generatedAllocatedBytes")?.as_u64() is .Some(_)
+        assert report.get("scannedAt")?.as_u64() is .Some(_)
+        let record = report.get("worktrees")?.at(0)?
+        for name in ["repositoryPath", "branch", "path", "status", "lastCommitAt", "generatedBytes", "generatedDirectories"] {
+            assert record.get_view(name) is .Some(_)
+        }
+        assert (record.get("activity")?.get("state")?.as_str() ?? "") == "likely-inactive"
+        assert (record.get("generatedDirectories")?.at(0)?.get("category")?.as_str() ?? "") == "buildOutput"
+        // An unreadable commit time is an explicit null, which the page checks for.
+        assert std.json.encode<Option<u64>>(.None) == "null"
+    }
+}
+
+test "checks a move request before touching anything" {
+    provide { TestHost } {
+        let t = std.r#test.TempDir.with_prefix("diet")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = make_repository(t.path(), "repo")?
+        put(root, "dist/bundle.js", "x")?
+        provide { Workspace.Disk([root.clone()], t.join("trash")?), Pages(test_access()) } {
+            let server = http.TestServer.new()?
+            let everything = "{\"worktreePath\": \"$root\"}"
+            assert server.call(post_move("t0", everything)).status == 400 // nothing scanned yet
+            assert server.call(get_report()).status == 200
+            assert server.call(post_move("wrong", everything)).status == 403
+            assert server.call(http.TestReq.post("/api/move-to-trash").host(TEST_HOST).body_json(everything)).status == 403
+            assert server.call(post_move("t0", "{\"worktreePath\": \"/elsewhere\"}")).status == 422
+            for body in [
+                "not json", "[]", "{\"path\": \"$root\"}", "{\"worktreePath\": 1}",
+                "{\"worktreePath\": \"$root\", \"directories\": \"dist\"}",
+                "{\"worktreePath\": \"$root\", \"directories\": [1]}",
+                // Not a list, so it must not be read as "move everything".
+                "{\"worktreePath\": \"$root\", \"directories\": null}",
+            ] {
+                assert server.call(post_move("t0", body)).status == 400
+            }
+        }
+        assert std.sys.Fs.exists(std.path.join(root, "dist/bundle.js"))?
+        assert !std.sys.Fs.exists(t.join("trash")?)?
+    }
+}
+
+test "moves a scanned worktree's folders and answers with a fresh report" {
+    provide { TestHost } {
+        let t = std.r#test.TempDir.with_prefix("diet")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = make_repository(t.path(), "repo")?
+        put(root, "dist/bundle.js", std.text.repeat("x", 4096))?
+        provide { Workspace.Disk([root.clone()], t.join("trash")?), Pages(test_access()) } {
+            let server = http.TestServer.new()?
+            assert server.call(get_report()).json<ReportResponse>()?.report.generated_bytes == 4096
+            let answer = server.call(post_move("t0", "{\"worktreePath\": \"$root\", \"directories\": [\"$root/dist\"]}"))
+            assert answer.status == 200
+            let moved = answer.json<MoveResponse>()?
+            assert moved.result.moved.len() == 1
+            assert moved.report.generated_bytes == 0
+        }
+        assert !std.sys.Fs.exists(std.path.join(root, "dist"))?
+    }
+}
+
+test "a request that waited for a scan shares it, and a later one scans again" {
+    provide { TestHost } {
+        let t = std.r#test.TempDir.with_prefix("diet")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = make_repository(t.path(), "repo")?
+        provide { Workspace.Disk([root.clone()], t.join("trash")?) } {
+            let arrived = std.sys.Clock.now()
+            assert Workspace.report(arrived).generated_bytes == 0
+            put(root, "dist/bundle.js", "1234")?
+            // Arrived before that scan finished: same result, no second scan.
+            assert Workspace.report(arrived).generated_bytes == 0
+            assert Workspace.report(std.sys.Clock.now()).generated_bytes == 4
+        }
+    }
+}
+
+test "a request stamped in the millisecond a scan finished scans again" {
+    let finished: u64 = 5_300_000
+    assert waited_for(finished, 4_999_999)
+    // Sent after the reply at 5.6 ms, but stamped 5 ms.
+    assert !waited_for(finished, 5_000_000)
+    assert !waited_for(finished, 6_000_000)
+}
+
+test "demo moves are simulated and later reports remember them" {
+    provide { std.sys.Clock.Live, Workspace.Demo, Pages(test_access()) } {
+        let server = http.TestServer.new()?
+        let before = server.call(get_report()).json<ReportResponse>()?.report
+        let target = before.worktrees[0]
+        assert target.activity.state == .LikelyInactive
+        assert server.call(post_move("t0", "{\"worktreePath\": \"/elsewhere\"}")).status == 422
+        let moved = server.call(post_move("t0", "{\"worktreePath\": \"${target.path}\"}")).json<MoveResponse>()?
+        let expected = before.generated_allocated_bytes - target.generated_allocated_bytes
+        assert moved.report.generated_allocated_bytes == expected
+        assert server.call(get_report()).json<ReportResponse>()?.report.generated_allocated_bytes == expected
+    }
+}

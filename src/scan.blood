@@ -6,16 +6,29 @@ pub const DISCOVERY_MAX_DEPTH: u64 = 4
 /// Git processes running at once.
 priv const GIT_CONCURRENCY: u64 = 8
 
+/// Variables that point Git at one repository whatever directory it runs in. Git sets them for its hooks
+/// and aliases, so a scan started from one would describe that repository instead.
+priv const GIT_REPOSITORY_VARIABLES: [str; 8] = [
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX",
+]
+
+/// `git -C <directory> <args>`, always about the repository `directory` is in.
+priv fn git_command(directory: str, args: Vec<str>) -> std.sys.Command {
+    let command = std.sys.command("env")
+    for name in GIT_REPOSITORY_VARIABLES {
+        std.sys.arg(mut command, "-u")
+        std.sys.arg(mut command, name)
+    }
+    for arg in ["git", "-C"] { std.sys.arg(mut command, arg) }
+    std.sys.arg(mut command, directory)
+    for arg in args { std.sys.arg(mut command, arg) }
+    command
+}
+
 /// Runs `git -C <directory> <args>` for each pair, a few at a time; results keep the input order.
 priv fn run_git(calls: Vec<(str, Vec<str>)>) -> Vec<Result<str, str>> needs { std.sys.Process } {
-    let commands = Vec.with_capacity<std.sys.Command>(calls.len())
-    for (directory, args) in calls {
-        let command = std.sys.command("git")
-        std.sys.arg(mut command, "-C")
-        std.sys.arg(mut command, directory)
-        for a in args { std.sys.arg(mut command, a) }
-        commands.push(move command)
-    }
+    let commands = [git_command(directory, args) for (directory, args) in calls]
     try {
         let outputs = std.sys.run_capture_batch(commands, GIT_CONCURRENCY)?
         [git_result(output) for output in outputs]

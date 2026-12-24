@@ -82,6 +82,19 @@ test "looks for repositories four levels down, not five" {
     }
 }
 
+test "git ignores a repository named by the environment, as inside a hook" {
+    provide { TestHost } {
+        let t = std.r#test.TempDir.with_prefix("diet")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = make_repository(t.path(), "repo")?
+        let command = git_command(root, ["rev-parse", "--absolute-git-dir"])
+        command.env = .Some([
+            "PATH=${std.sys.Env.var("PATH") ?? ""}", "GIT_DIR=${t.path()}/elsewhere", "GIT_WORK_TREE=${t.path()}", "GIT_INDEX_FILE=/nowhere",
+        ])
+        assert std.sys.Process.run(command)?.stdout.trim() == std.path.join(root, ".git")
+    }
+}
+
 test "notes names discovery cannot follow" {
     provide { TestHost } {
         let t = std.r#test.TempDir.with_prefix("diet")?

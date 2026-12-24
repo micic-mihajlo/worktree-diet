@@ -18,7 +18,6 @@ $(PAGE): $(PAGE_SOURCES) scripts/embed_page.blood | $(BINDGEN)
 	rm -rf build/page $(@D)
 	$(BINDGEN) --target web --no-typescript --out-dir build/page --out-name app $(WASM)
 	cp -R page/index.html page/fonts build/page/
-	rm build/page/fonts/LICENSE.txt
 	find build/page -type f -exec gzip -9nf {} +
 	$(BLOOD) run scripts/embed_page.blood -- build/page $(@D)
 

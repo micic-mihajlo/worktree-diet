@@ -16,6 +16,7 @@ fn content_type(path: str) -> str {
     if path.ends_with(".js") { return "text/javascript; charset=utf-8" }
     if path.ends_with(".wasm") { return "application/wasm" }
     if path.ends_with(".woff2") { return "font/woff2" }
+    if path.ends_with(".txt") { return "text/plain; charset=utf-8" }
     "application/octet-stream"
 }
 

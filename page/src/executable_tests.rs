@@ -75,6 +75,10 @@ fn the_executable_serves_the_page_and_its_api() {
     for file in imports.into_iter().chain(fonts) {
         assert_eq!(server.request(&format!("/{file}"), &[]).0, 200, "{file} is embedded");
     }
+    // The fonts' license has to travel with every copy of them.
+    let (status, content_type, license) = server.request("/fonts/LICENSE.txt", &[]);
+    assert_eq!((status, content_type.as_str()), (200, "text/plain; charset=utf-8"));
+    assert!(String::from_utf8(license).unwrap().contains("SIL OPEN FONT LICENSE"));
     let (_, content_type, wasm) = server.request("/app_bg.wasm", &[]);
     assert_eq!((content_type.as_str(), &wasm[..4]), ("application/wasm", b"\0asm".as_slice()));
 
